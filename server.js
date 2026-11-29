@@ -50,7 +50,10 @@ async function save(region){
  await rename(path+'.tmp',path+'.json');
 }
 const hash=value=>createHash('sha256').update(JSON.stringify(value??null)).digest('hex');
-const selectors=new Map(Object.keys(shutdownsPages).map(region=>[region,createTransportSelector({proxyUrl:process.env.DTEK_PROXY_URL,healthUrl:process.env.DTEK_PROXY_HEALTH_URL,retrySeconds})]));
+const selectors=new Map(Object.keys(shutdownsPages).map(region=>[region,createTransportSelector({
+ proxyUrl:process.env.DTEK_PROXY_URL,healthUrl:process.env.DTEK_PROXY_HEALTH_URL,
+ openvpnUrl:process.env.DTEK_OPENVPN_PROXY_URL,openvpnHealthUrl:process.env.DTEK_OPENVPN_HEALTH_URL,retrySeconds
+})]));
 const upstreamPauses=new Map();
 const pendingRevisions=new Map();
 const intervalFor=region=>selectors.has(region)?
@@ -93,10 +96,6 @@ async function poll(region){
    try{next=await scrape(region,{proxyUrl:route.proxyUrl});}
    catch(error){
     recordFailure(error,route.name);
-    if(!(error instanceof DtekAccessError)&&route.name==='vpn'){
-     selector.failed(route);
-     try{next=await scrape(region);routeName='direct';}catch(failure){recordFailure(failure,'direct');}
-    }
    }
   }
   const dates=scheduleDates();

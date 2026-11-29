@@ -1,4 +1,4 @@
-"""PPTP and a fail-closed HTTP proxy inside their own Docker network namespace."""
+"""VPN and a fail-closed HTTP proxy inside their own Docker network namespace."""
 import http.server
 import ipaddress
 import json
@@ -9,27 +9,49 @@ import subprocess
 import threading
 import time
 
-server_ip = str(ipaddress.IPv4Address(os.environ['PPTP_SERVER']))
-username, password = os.environ['PPTP_USERNAME'], os.environ['PPTP_PASSWORD']
-if not username or not password or any(c in username + password for c in '\r\n\0'):
-    raise ValueError('Invalid PPTP credentials')
-
 def quoted(value):
     return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
-gateway = json.loads(subprocess.check_output(['ip', '-j', '-4', 'route', 'show', 'default']))[0]
-subprocess.run(['ip', 'route', 'replace', server_ip + '/32', 'via', gateway['gateway'], 'dev', gateway['dev']], check=True)
-options = '\n'.join([
-    'pty ' + quoted('pptp ' + server_ip + ' --nolaunchpppd'),
-    'name ' + quoted(username), 'password ' + quoted(password),
-    'noauth', 'noipdefault', 'nodetach', 'hide-password', 'logfd 1',
-    'defaultroute', 'replacedefaultroute', 'persist', 'maxfail 0', 'holdoff 5',
-    'refuse-eap', 'refuse-pap', 'refuse-chap', 'refuse-mschap', 'require-mppe-128',
-    'nobsdcomp', 'nodeflate', 'mtu 1400', 'mru 1400', 'unit 0',
-    'lcp-echo-interval 5', 'lcp-echo-failure 3'
-]) + '\n'
+def openvpn_command(profile):
+    remote, = [line.split()[1:] for line in Path(profile).read_text().splitlines() if line.startswith('remote ')]
+    server, port = remote
+    server = str(ipaddress.IPv4Address(server))
+    gateway = json.loads(subprocess.check_output(['ip', '-j', '-4', 'route', 'show', 'default']))[0]
+    dev = gateway['dev']
+    subnet, = json.loads(subprocess.check_output(['ip', '-j', '-4', 'route', 'show', 'dev', dev, 'scope', 'link']))
+    for rule in [
+        ['-o', 'lo'], ['-o', 'tun0'],
+        ['-o', dev, '-d', server, '-p', 'udp', '--dport', str(int(port))],
+        ['-o', dev, '-d', subnet['dst'], '-m', 'conntrack', '--ctstate', 'ESTABLISHED,RELATED'],
+    ]:
+        subprocess.run(['iptables', '-A', 'OUTPUT', *rule, '-j', 'ACCEPT'], check=True)
+    subprocess.run(['iptables', '-P', 'OUTPUT', 'DROP'], check=True)
+    Path('/etc/resolv.conf').write_text('nameserver 1.1.1.1\n')
+    return ['openvpn', '--config', profile, '--dev', 'tun0']
+
+def pptp_command():
+    server_ip = str(ipaddress.IPv4Address(os.environ['PPTP_SERVER']))
+    username, password = os.environ['PPTP_USERNAME'], os.environ['PPTP_PASSWORD']
+    if not username or not password or any(c in username + password for c in '\r\n\0'):
+        raise ValueError('Invalid PPTP credentials')
+    gateway = json.loads(subprocess.check_output(['ip', '-j', '-4', 'route', 'show', 'default']))[0]
+    subprocess.run(['ip', 'route', 'replace', server_ip + '/32', 'via', gateway['gateway'], 'dev', gateway['dev']], check=True)
+    options = '\n'.join([
+        'pty ' + quoted('pptp ' + server_ip + ' --nolaunchpppd'),
+        'name ' + quoted(username), 'password ' + quoted(password),
+        'noauth', 'noipdefault', 'nodetach', 'hide-password', 'logfd 1',
+        'defaultroute', 'replacedefaultroute', 'persist', 'maxfail 0', 'holdoff 5',
+        'refuse-eap', 'refuse-pap', 'refuse-chap', 'refuse-mschap', 'require-mppe-128',
+        'nobsdcomp', 'nodeflate', 'mtu 1400', 'mru 1400', 'unit 0',
+        'lcp-echo-interval 5', 'lcp-echo-failure 3'
+    ]) + '\n'
+    Path('/run/pptp-options').write_text(options)
+    return ['pppd', 'file', '/run/pptp-options']
+
 os.umask(0o077)
-Path('/run/pptp-options').write_text(options)
+profile = os.environ.get('OPENVPN_PROFILE')
+device = 'tun0' if profile else 'ppp0'
+command = openvpn_command(profile) if profile else pptp_command()
 health = {'healthy': False, 'checkedAt': 0, 'egressIp': None}
 stopping = threading.Event()
 
@@ -48,7 +70,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 httpd = http.server.ThreadingHTTPServer(('0.0.0.0', 8889), Handler)
 threading.Thread(target=httpd.serve_forever, daemon=True).start()
-ppp = subprocess.Popen(['pppd', 'file', '/run/pptp-options'])
+vpn = subprocess.Popen(command)
 proxy = None
 bound_ip = None
 next_probe = 0
@@ -69,9 +91,9 @@ signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
 try:
     while not stopping.is_set():
-        if ppp.poll() is not None:
-            raise RuntimeError('PPTP process exited; container will restart')
-        result = subprocess.run(['ip', '-j', '-4', 'addr', 'show', 'dev', 'ppp0'], capture_output=True, text=True)
+        if vpn.poll() is not None:
+            raise RuntimeError('VPN process exited; container will restart')
+        result = subprocess.run(['ip', '-j', '-4', 'addr', 'show', 'dev', device], capture_output=True, text=True)
         addresses = json.loads(result.stdout or '[]') if result.returncode == 0 else []
         address = next((item['local'] for link in addresses for item in link.get('addr_info', []) if item.get('family') == 'inet'), None)
         if not address:
@@ -103,5 +125,5 @@ try:
 finally:
     health['healthy'] = False
     terminate(proxy)
-    terminate(ppp)
+    terminate(vpn)
     httpd.shutdown()
