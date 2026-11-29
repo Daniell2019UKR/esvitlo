@@ -90,6 +90,29 @@ test('an identical mirror confirms freshness without replacing the official revi
  assert.equal(result.schedule.dataSource,null);
 });
 
+test('undated changes need consecutive matching polls',()=>{
+ const [today]=twoDays();
+ const modified={...today,groups:{'1.1':Array(48).fill(false)}};
+ const saved={days:[today]};
+ const incoming={days:[modified]};
+ const first=mergeDtekSchedules(incoming,saved,evening);
+ assert.deepEqual(first.schedule.days,[today]);
+ assert.deepEqual(mergeDtekSchedules(incoming,saved,evening,first.candidates).schedule.days,[modified]);
+ const unchanged=mergeDtekSchedules(saved,saved,evening,first.candidates);
+ assert.deepEqual(mergeDtekSchedules(incoming,saved,evening,unchanged.candidates).schedule.days,[today]);
+});
+
+test('403 and 429 stop the DTEK request before using a browser fallback',async()=>{
+ for(const status of [403,429]){
+  const fetchImpl=async(_url,options)=>{
+   assert.equal(options.cache,'no-store');
+   return new Response(null,{status});
+  };
+  const browserType={launch:()=>assert.fail('Unexpected browser request')};
+  await assert.rejects(scrape('o',{fetchImpl,browserType}),{status});
+ }
+});
+
 test('parses today and tomorrow independently in calendar order',()=>{
  const days=twoDays();
  assert.deepEqual(days.map(d=>d.date),['2026-11-13','2026-11-14']);

@@ -1,28 +1,7 @@
 const source = 'https://cek.dp.ua/index.php/cpojivaham/pobutovi-spozhyvachi/viznachennya-chergy.html';
 const mykolaivSource = 'https://off.energy.mk.ua/';
 const odesaSource = 'https://www.dtek-oem.com.ua/ua/shutdowns';
-const khmelnytskyiSource = 'https://hoe.com.ua/shutdown/new';
 export const addressRegions = ['o','cek','mykolaiv'];
-const powerOn = {
- lviv: {source:'https://poweron.loe.lviv.ua/',api:'https://power-api.loe.lviv.ua/api/'},
- zhytomyr: {source:'https://ztoe-poweron.inneti.net/',api:'https://api-ztoe-poweron.inneti.net/api/'}
-};
-export const outageRegions = ['o','khmelnytskyi',...Object.keys(powerOn)];
-
-export function odesaOutage(house) {
- if (!house || house.cek || typeof house.type !== 'string') return {status:'unavailable'};
- if (house.type === '1') return {status:'no_emergency'};
- if (house.type === '' && house.sub_type === '' && house.start_date === '' && house.end_date === '')
-  return {status:'no_emergency'};
- if (house.type !== '2') return {status:'unavailable'};
- const clean = value => typeof value==='string'?value.replace(/<[^>]*>/gu,'').replace(/\s+/gu,' ').trim().slice(0,200):'';
- const reason=clean(house.sub_type);
- if (/^(?:стабілізаційн|планов)/iu.test(reason)) return {status:'no_emergency'};
- if (!/^(?:аварій|екстрен)/iu.test(reason)) return {status:'unavailable'};
- return {status:'active',reason,startedAt:clean(house.start_date),
-  estimatedRestoration:clean(house.end_date)};
-}
-
 const normal = value => value.normalize('NFC').toLocaleLowerCase('uk')
  .replace(/[’ʼ`]/gu,"'").replace(/\s+/gu,' ').trim();
 const city = value => normal(value).replace(/^(?:м\.|с\.|смт\.?|с-ще)\s*/u,'');
@@ -60,7 +39,7 @@ async function odesaData(session, method, fields = {}) {
  return data;
 }
 
-async function resolveOdesa(input, outage=false) {
+async function resolveOdesa(input) {
  if (!odesa || Date.now() >= odesa.expires) {
   odesaRequest ??= (async () => {
    const response = await fetch(odesaSource,{redirect:'error',signal:AbortSignal.timeout(5000)});
@@ -76,7 +55,6 @@ async function resolveOdesa(input, outage=false) {
   await odesaRequest;
  }
  const groups=new Set();
- const matches=[];
  for(const [town,streets] of Object.entries(odesa.streets)){
   if(city(town)!==city(input.city)||!Array.isArray(streets))continue;
   for(const road of streets){
@@ -84,7 +62,6 @@ async function resolveOdesa(input, outage=false) {
    const {data}=await odesaData(odesa,'getHomeNum',{city:town,street:road});
    for(const [number,house] of Object.entries(data??{})){
     if(normal(number)!==normal(input.house))continue;
-    if(outage){matches.push(house);continue;}
     for(const value of Array.isArray(house?.sub_type_reason)?house.sub_type_reason:[]){
      const match=/^GPV([1-6]\.[12])$/.exec(value);
      if(match)groups.add(match[1]);
@@ -92,114 +69,7 @@ async function resolveOdesa(input, outage=false) {
    }
   }
  }
- if(outage){
-  if(matches.length!==1)return {status:matches.length?'ambiguous':'not_found'};
-  return odesaOutage(matches[0]);
- }
  return [...groups].sort();
-}
-
-export function khmelnytskyiOutage(html) {
- if (html.includes('За вказаною адресою відсутнє зареєстроване відключення')) return {status:'no_emergency'};
- if (!/<table[^>]+class="[^"]*\btable-shutdowns\b/u.test(html)||!html.includes('Вид робіт')) return {status:'unavailable'};
- const rows=[...html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/giu)].map(([,row])=>
-  [...row.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/giu)].map(([,cell])=>cell.replace(/<[^>]*>/gu,'').trim()));
- const local=rows.filter(row=>row[0]==='Аварійні'&&row[1]==='Аварійне'&&row.length===6);
- if (local.length>1) return {status:'ambiguous'};
- if (local.length===1) return {status:'active',reason:'Аварійні роботи',
-  startedAt:local[0][4],estimatedRestoration:local[0][5]==='-'?'':local[0][5]};
- return rows.some(row=>row[0]&&!/^(?:Планові|Графік погодинних відключень)$/u.test(row[0])) ?
-  {status:'unavailable'}:{status:'no_emergency'};
-}
-
-async function resolveKhmelnytskyi(input) {
- const read=async(path,body)=>{
-  const response=await fetch(new URL(path,khmelnytskyiSource),{...(body?{method:'POST',body}:{}),redirect:'error',
-   headers:{'X-Requested-With':'XMLHttpRequest',referer:khmelnytskyiSource},signal:AbortSignal.timeout(3000)});
-  if(!response.ok)throw Error('Address source unavailable');
-  return response;
- };
- const matches=(items,value,normalize)=>items.filter(item=>Number.isSafeInteger(item.id)&&typeof item.text==='string'&&
-  normalize(item.text)===normalize(value));
- const settlements=await (await read('/settlements?term='+encodeURIComponent(city(input.city).split(' (')[0]))).json();
- const exact=matches(settlements,input.city,city);
- const towns=exact.length?exact:matches(settlements,input.city,value=>city(value).split(' (')[0]);
- if(towns.length!==1)return {status:towns.length?'ambiguous':'not_found'};
- const roads=matches(await (await read('/streets/'+towns[0].id+'?term='+encodeURIComponent(street(input.street)))).json(),input.street,street);
- if(roads.length!==1)return {status:roads.length?'ambiguous':'not_found'};
- const houses=await (await read('/houses/'+roads[0].id)).json();
- const matching=houses.filter(value=>typeof value==='string'&&normal(value)===normal(input.house));
- if(matching.length!==1)return {status:matching.length?'ambiguous':'not_found'};
- return khmelnytskyiOutage(await (await read('/shutdown-events',new URLSearchParams({
-  streetId:roads[0].id,house:matching[0]}))).text());
-}
-
-const powerOnCities=new Map();
-const houseKey=value=>normal(value).replace(/(?<=\d)[\s-]+(?=\p{L}$)/u,'');
-const operatorTime=new Intl.DateTimeFormat('uk-UA',{timeZone:'Europe/Kyiv',dateStyle:'short',timeStyle:'short'});
-const displayTime=value=>typeof value==='string'&&Number.isFinite(Date.parse(value))?operatorTime.format(new Date(value)):'';
-
-export function powerOnOutage(rows,house) {
- let uncertain=false;
- const active=new Map();
- for(const row of rows){
-  if(row?.typeOff!==1||row.switchSubReason!==0)continue;
-  if(typeof row.buildingNames!=='string'||!row.buildingNames){uncertain=true;continue;}
-  const names=row.buildingNames.split(',').map(houseKey);
-  if(names.includes(houseKey(house)))active.set(JSON.stringify([row.dateEvent,row.datePlanIn]),row);
-  else if(names.some(name=>!/^\d+[\p{L}]?(?:\/\d+[\p{L}]?)?$/u.test(name)))uncertain=true;
- }
- if(active.size>1)return {status:'ambiguous'};
- if(active.size===1){
-  const [row]=active.values();
-  return {status:'active',reason:'Аварійне відключення',
-   startedAt:displayTime(row.dateEvent),estimatedRestoration:displayTime(row.datePlanIn)};
- }
- return {status:uncertain?'unavailable':'no_emergency'};
-}
-
-async function resolvePowerOn(region,input) {
- const {api,source}=powerOn[region];
- const read=async (path,query)=>{
-  const url=new URL(path,api);url.search=new URLSearchParams({pagination:'false',...query});
-  const r=await fetch(url,{redirect:'error',headers:{accept:'application/json',referer:source},signal:AbortSignal.timeout(3000)});
-  if(!r.ok)throw Error('Address source unavailable');
-  const json=await r.json(), rows=Array.isArray(json)?json:json['hydra:member'];
-  if(!Array.isArray(rows)||(!Array.isArray(json)&&json['hydra:totalItems']!==rows.length))throw Error('Invalid address response');
-  return rows;
- };
- let catalog=powerOnCities.get(region);
- if(!catalog||catalog.expires<=Date.now()){
-  catalog={expires:Date.now()+3600000,rows:read('pw_cities').catch(error=>{powerOnCities.delete(region);throw error;})};
-  powerOnCities.set(region,catalog);
- }
- const matches=(rows,value,normalize)=>rows.filter(item=>Number.isSafeInteger(item.id)&&typeof item.name==='string'&&
-  normalize(item.name)===normalize(value));
- const [town,district]=input.city.split(/\s*\(/u,2);
- const towns=matches(await catalog.rows,town,city).filter(item=>
-  !district||normal(item.otg?.name??'')===normal(district.replace(/\)\s*$/u,'')));
- if(towns.length!==1)return {status:towns.length?'ambiguous':'not_found'};
- const cityId=towns[0].id;
- const roads=matches(await read('pw_streets',{'city.id':cityId}),input.street,street);
- if(roads.length!==1)return {status:roads.length?'ambiguous':'not_found'};
- const streetId=roads[0].id;
- const rows=await read('pw_accidents',{'city.id':cityId,'street.id':streetId});
- if(rows.some(row=>!Number.isInteger(row.typeOff)||row.street?.id!==streetId||row.city?.id!==cityId))
-  return {status:'unavailable'};
- return powerOnOutage(rows,input.house);
-}
-
-export async function lookupOutage(region,input) {
- if(!outageRegions.includes(region))return {status:'unsupported'};
- if(['city','street','house'].some(key=>typeof input[key]!=='string'||!input[key].trim()||
-  input[key].length>100||/[\u0000-\u001f\u007f]/u.test(input[key])))return {status:'invalid'};
- const source=region==='o'?odesaSource:powerOn[region]?.source??khmelnytskyiSource;
- try{
-  const result=region==='o'?await resolveOdesa(input,true):region==='khmelnytskyi'?
-   await resolveKhmelnytskyi(input):await resolvePowerOn(region,input);
-  return {...result,source};
- }
- catch{return {status:'unavailable',source};}
 }
 
 async function mykolaivData(path) {

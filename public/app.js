@@ -1,5 +1,5 @@
 import {regionNames,isRegion,availableGroups} from './regions.js?v=regional';
-import {scheduleDates, currentSlot, outageHours, changedRanges} from './dates.js?v=outline-colors';
+import {scheduleDates, currentSlot, outageHours, durationText, changedRanges} from './dates.js?v=duration';
 
 const $=s=>document.querySelector(s);
 let data, region='', filter='', connectionError=false, requestVersion=0;
@@ -43,57 +43,6 @@ region=isRegion(requested)?requested:isRegion(stored('region'))?stored('region')
 const regionSelect=$('#region-select');
 for(const [code,name] of Object.entries(regionNames))regionSelect.add(new Option(name,code));
 if(region)regionSelect.value=region;
-const addressPanel=$('#address-outage');
-const addressForm=$('#address-outage-form');
-const addressResult=$('#address-outage-result');
-const addressFields=['city','street','house'];
-let addressRegion;
-let outageRegions=new Set();
-function showAddressPanel(){
- addressPanel.hidden=!outageRegions.has(region);
- if(addressRegion===region)return;
- addressRegion=region;
- addressForm.reset();
- addressResult.textContent='';
- addressResult.classList.remove('address-alert');
- try{
-  const saved=JSON.parse(stored('outage-address:'+region)||'null');
-  for(const field of addressFields){
-   if(typeof saved?.[field]==='string')addressForm.elements.namedItem(field).value=saved[field].slice(0,100);
-  }
- }catch{/* Ignore invalid saved addresses. */}
-}
-fetch('/api/v1/regions').then(response=>response.json()).then(catalog=>{
- outageRegions=new Set(catalog.regions.filter(item=>item.outageLookup).map(item=>item.code));
- showAddressPanel();
-}).catch(()=>{});
-addressForm.oninput=()=>{addressResult.textContent='';addressResult.classList.remove('address-alert');};
-addressForm.onsubmit=async event=>{
- event.preventDefault();
- const fields=Object.fromEntries(addressFields.map(field=>[field,addressForm.elements.namedItem(field).value.trim()]));
- const input={...fields,region};
- if(Object.values(fields).some(value=>!value))return;
- const button=addressForm.querySelector('button');
- button.disabled=true;
- addressResult.classList.remove('address-alert');
- addressResult.textContent='Перевіряємо…';
- try{
-  const response=await fetch('/api/v1/address-outage',{method:'POST',
-   headers:{'Content-Type':'application/json'},body:JSON.stringify(input),signal:AbortSignal.timeout(15000)});
-  const result=await response.json();
-  if(region!==input.region||addressFields.some(field=>addressForm.elements.namedItem(field).value.trim()!==fields[field]))return;
-  if(response.ok&&['active','no_emergency'].includes(result.status))remember('outage-address:'+input.region,JSON.stringify(fields));
-  const messages={no_emergency:'Оператор не повідомив про аварію за цією адресою.',
-   not_found:'Оператор не знайшов цей будинок.',ambiguous:'Адреса неоднозначна. Уточніть її на сайті оператора.',
-   rate_limited:'Забагато запитів. Спробуйте трохи пізніше.'};
-  addressResult.classList.toggle('address-alert',result.status==='active');
-  addressResult.textContent=result.status==='active'?['Аварійне відключення',result.reason,
-   result.startedAt&&'Початок: '+result.startedAt,
-   result.estimatedRestoration&&'Орієнтовне відновлення: '+result.estimatedRestoration].filter(Boolean).join('\n'):
-   messages[result.status]??'Не вдалося перевірити аварії. Спробуйте пізніше.';
- }catch{if(region===input.region&&addressResult.textContent==='Перевіряємо…')addressResult.textContent='Не вдалося перевірити аварії. Спробуйте пізніше.';}
- finally{button.disabled=false;}
-};
 function restoreGroup(code, legacy=false,snapshot={region:code}){
  const select=$('#group');
  const groups=availableGroups(snapshot);
@@ -110,7 +59,6 @@ restoreGroup(region);
 $('#group').onchange=e=>{filter=e.target.value;favoriteList.hidden=filter!=='favorites';if(region)remember('group:'+region,filter);render();};
 regionSelect.onchange=()=>{
  region=regionSelect.value;remember('region',region);restoreGroup(region);
- showAddressPanel();
  data=null;$('#chart').replaceChildren();$('#emergency').hidden=true;$('#my-group').hidden=true;
  $('#region').textContent=regionNames[region];$('#source').removeAttribute('href');
  $('#public-api').href='/api/v1/schedules?region='+region;
@@ -120,11 +68,6 @@ regionSelect.onchange=()=>{
 };
 const time=v=>v?new Date(v).toLocaleString('uk-UA',{timeZone:'Europe/Kyiv',dateStyle:'short',timeStyle:'short'}):'—';
 const clock=slot=>`${String(Math.floor(slot/2)).padStart(2,'0')}:${slot%2?'30':'00'}`;
-function durationText(minutes){
- const hours=Math.floor(minutes/60), remainder=minutes%60;
- if(!hours)return `${remainder} хв`;
- return remainder?`${hours} год ${remainder} хв`:`${hours} год`;
-}
 const setText=(selector,value)=>{const node=$(selector);if(node.textContent!==value)node.textContent=value;};
 
 function renderMyGroup(dates, now, stale){
@@ -308,7 +251,6 @@ async function load(){
   if(version!==requestVersion)return;
   const legacy=!region;
   if(!region){region=next.region;regionSelect.value=region;}
-  showAddressPanel();
   restoreGroup(region,legacy,next);
   if(next.current?.days?.length) {
    remember('offline-schedule:'+region,JSON.stringify(next));

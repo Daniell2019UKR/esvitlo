@@ -30,6 +30,20 @@ test('slots opt-in preserves the original group arrays and has its own ETag',()=
  assert.notEqual(result.headers.ETag,request().headers.ETag);
 });
 
+test('previous versions are opt-in, date and group scoped, and omit retained or newly published days',()=>{
+ const original={date:'2026-11-13',groups:{'1.1':Array(48).fill(false),'1.2':Array(48).fill(true)}};
+ const state={...snapshot,previous:{days:[original]}};
+ const defaultResult=request('',state);
+ assert.equal(JSON.parse(defaultResult.body).previousDays,undefined);
+ const result=request('?include=previous&group=1.1',state);
+ assert.notEqual(result.headers.ETag,request('?group=1.1',state).headers.ETag);
+ assert.deepEqual(JSON.parse(result.body).previousDays,compactDays([{date:original.date,groups:{'1.1':original.groups['1.1']}}]));
+ assert.deepEqual(JSON.parse(request('?date=2026-11-14&include=previous',state).body).previousDays,[]);
+ const retained={...state,current:{...state.current,retainedDates:[original.date]}};
+ assert.deepEqual(JSON.parse(request('?include=previous',retained).body).previousDays,[]);
+ assert.equal(request('?include=everything',state).status,400);
+});
+
 const slotIndex=value=>{const [hour,minute]=value.split(':').map(Number);return hour*2+minute/30;};
 function expand(day){
  const groups={};

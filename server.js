@@ -5,36 +5,30 @@ import {isIP} from 'node:net';
 import {scrape,mergeSchedules,mergeDtekSchedules} from './schedule.js';
 import {shutdownsPages} from './vendor/constants.js';
 import {schedulesResponse} from './api.js';
-import {createTransportSelector} from './transport.js';
+import {createTransportSelector,dtekPollInterval,DtekAccessError} from './transport.js';
 import {createTelegram} from './telegram.js';
 import {regionNames,isRegion} from './public/regions.js';
 import {regionalSources,scrapeRegional} from './regional-sources.js';
 import {scheduleDates} from './public/dates.js';
 import {createPush} from './push.js';
-import {addressRegions,lookupAddress,outageRegions,lookupOutage} from './address-lookup.js';
+import {addressRegions,lookupAddress} from './address-lookup.js';
 import {confirmEmergency} from './emergency.js';
-import {createAddressWatch} from './address-watch.js';
 
 const defaultRegion=process.env.REGION||'o';
 const regions=Object.keys(regionNames);
 if(!isRegion(defaultRegion))throw Error('Unknown REGION');
 const intervalSeconds=Number(process.env.POLL_INTERVAL_SECONDS||120);
 if(!Number.isFinite(intervalSeconds)||intervalSeconds<30||intervalSeconds>3600)throw Error('POLL_INTERVAL_SECONDS must be between 30 and 3600');
-const dtekIntervalSeconds=Number(process.env.DTEK_POLL_INTERVAL_SECONDS||300);
+const dtekIntervalSeconds=Number(process.env.DTEK_POLL_INTERVAL_SECONDS||60);
 if(!Number.isFinite(dtekIntervalSeconds)||dtekIntervalSeconds<30||dtekIntervalSeconds>3600)throw Error('DTEK_POLL_INTERVAL_SECONDS must be between 30 and 3600');
+const dtekFallbackSeconds=Number(process.env.DTEK_FALLBACK_POLL_INTERVAL_SECONDS||Math.max(180,dtekIntervalSeconds));
+if(!Number.isFinite(dtekFallbackSeconds)||dtekFallbackSeconds<dtekIntervalSeconds||dtekFallbackSeconds>3600)throw Error('DTEK_FALLBACK_POLL_INTERVAL_SECONDS must be between DTEK_POLL_INTERVAL_SECONDS and 3600');
 const retrySeconds=Number(process.env.VPN_RETRY_SECONDS||60);
 if(!Number.isFinite(retrySeconds)||retrySeconds<10)throw Error('VPN_RETRY_SECONDS must be at least 10');
 const dir=process.env.DATA_DIR||'./data';
 const audit=process.env.DETAILED_LOGGING==='1'?(event,fields)=>console.info(JSON.stringify({event,...fields})):undefined;
 const sendPush=createPush(dir,audit);
 await mkdir(dir,{recursive:true});
-const addressWatch=await createAddressWatch({dir,send:sendPush.sendAddress,audit});
-let addressTask;
-const addressTimer=setInterval(()=>{
- if(addressTask)return;
- addressTask=addressWatch.tick().catch(()=>console.warn('Address watch check failed.')).finally(()=>{addressTask=null;});
-},15000);
-addressTimer.unref();
 const empty=()=>({current:null,previous:null,checkedAt:null,lastSuccess:null,error:null,emergency:{active:null,message:null,areas:[],checkedAt:null,stale:true}});
 const states=new Map();
 const fileFor=region=>dir+'/state-'+region;
@@ -57,7 +51,10 @@ async function save(region){
 }
 const hash=value=>createHash('sha256').update(JSON.stringify(value??null)).digest('hex');
 const selectors=new Map(Object.keys(shutdownsPages).map(region=>[region,createTransportSelector({proxyUrl:process.env.DTEK_PROXY_URL,healthUrl:process.env.DTEK_PROXY_HEALTH_URL,retrySeconds})]));
-const intervalFor=region=>selectors.has(region)?dtekIntervalSeconds:intervalSeconds;
+const upstreamPauses=new Map();
+const pendingRevisions=new Map();
+const intervalFor=region=>selectors.has(region)?
+ dtekPollInterval(selectors.get(region),dtekIntervalSeconds,dtekFallbackSeconds,upstreamPauses.get(region)):intervalSeconds;
 const refreshTimes=new Map();
 let telegram;
 function snapshot(region=defaultRegion){
@@ -66,7 +63,7 @@ function snapshot(region=defaultRegion){
  return {current,previous,checkedAt,lastSuccess,error,emergency,region,source:regionalSources[region],dataSource:current?.dataSource??regionalSources[region],telegramEnabled:Boolean(telegram?.enabled),telegramUsername:telegram?.getUsername()||null,
  api:{endpoint:'/api/v1/schedules',refreshIntervalSeconds:intervalFor(region),nextRefreshAt:refreshTimes.get(region)??null}};
 }
-telegram=await createTelegram({token:process.env.TELEGRAM_BOT_TOKEN,dataDir:dir,defaultRegion,getSnapshot:snapshot,lookupAddress,lookupOutage,audit,publicUrl:process.env.PUBLIC_URL||''});
+telegram=await createTelegram({token:process.env.TELEGRAM_BOT_TOKEN,dataDir:dir,defaultRegion,getSnapshot:snapshot,lookupAddress,audit,publicUrl:process.env.PUBLIC_URL||''});
 telegram.start();
 
 async function poll(region){
@@ -76,19 +73,29 @@ async function poll(region){
  const pollId=audit?randomUUID():undefined;
  const started=Date.now();
  const trace=(event,fields)=>audit?.(event,{pollId,region,...fields});
+ const recordFailure=(error,route)=>{
+  if(error instanceof DtekAccessError){
+   upstreamPauses.set(region,error.retryAt);
+   trace('source_paused',{route,status:error.status,retryAt:new Date(error.retryAt).toISOString()});
+   return;
+  }
+  trace('source_failed',{route});
+ };
  trace('poll_started',{});
  let noticeRead=false;
+ const pending=pendingRevisions.get(region);
+ pendingRevisions.delete(region);
  try{
   let next,routeName='regional';
-  if(selector){
+  if(selector&&!(upstreamPauses.get(region)>Date.now())){
    const route=await selector.take();
    routeName=route.name;
    try{next=await scrape(region,{proxyUrl:route.proxyUrl});}
-   catch{
-    trace('source_failed',{route:route.name});
-    selector.failed(route);
-    if(route.name==='vpn'){
-     try{next=await scrape(region);routeName='direct';}catch{trace('source_failed',{route:'direct'});}
+   catch(error){
+    recordFailure(error,route.name);
+    if(!(error instanceof DtekAccessError)&&route.name==='vpn'){
+     selector.failed(route);
+     try{next=await scrape(region);routeName='direct';}catch(failure){recordFailure(failure,'direct');}
     }
    }
   }
@@ -120,7 +127,8 @@ async function poll(region){
     region,route:noticeRoute,active:next.emergency.active,kind:next.emergency.kind??null}));
   }
   if(next.days.length){
-   const revision=selector?mergeDtekSchedules(next,state.current):null;
+   const revision=selector?mergeDtekSchedules(next,state.current,new Date(),pending):null;
+   if(revision)pendingRevisions.set(region,revision.candidates);
    if(audit)trace('schedule_checked',{route:routeName,source:next.dataSource??'dtek',sourceUpdatedAt:next.sourceUpdatedAt,
     published:next.days.map(day=>({date:day.date,hash:hash(day.groups)})),rejected:revision?.rejected??[]});
    if(revision?.rejected.length)console.info(JSON.stringify({event:'schedule_revision_rejected',region,route:routeName,revisions:revision.rejected}));
@@ -192,23 +200,7 @@ const allowAddressRequest=rateLimiter(10,60);
 const allowWatchRequest=rateLimiter(12,120);
 const addressFields=['region','city','street','house'];
 let runningAddressRequests=0;
-async function updateAddressWatch(req,res,url){
- const finish=code=>{res.writeHead(code,{'Cache-Control':'private, no-store',...(code===204?{}:{Connection:'close'})});res.end();};
- if(req.method!=='POST')return finish(405);
- if(!allowWatchRequest(req))return finish(429);
- if(url.search||req.headers['transfer-encoding']||req.headers['content-encoding']||
-    !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers['content-type']??'')||
-    !/^[1-9]\d{0,4}$/u.test(req.headers['content-length']??''))return finish(400);
- if(Number(req.headers['content-length'])>24576)return finish(413);
- let body;
- try{
-  const chunks=[];
-  for await(const chunk of req)chunks.push(chunk);
-  body=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));
- }catch{return finish(400);}
- finish(await addressWatch.update(req.headers.authorization,body));
-}
-async function handleAddress(req,res,url,outage){
+async function handleAddress(req,res,url){
  const headers={'Content-Type':'application/json; charset=utf-8','Cache-Control':'private, no-store',
   'Access-Control-Allow-Origin':'*','Access-Control-Expose-Headers':'Retry-After'};
  const respond=(code,result,extra)=>{res.writeHead(code,{...headers,...extra});res.end(JSON.stringify(result));};
@@ -241,11 +233,11 @@ async function handleAddress(req,res,url,outage){
      addressFields.some(key=>typeof input[key]!=='string'||!input[key].trim()||
       input[key].length>100||/[\u0000-\u001f\u007f]/u.test(input[key]))||!isRegion(input.region))throw Error('Invalid input');
  }catch{reject(400,'invalid');return;}
- if(!(outage?outageRegions:addressRegions).includes(input.region)){respond(200,{status:'unsupported',groups:[]});return;}
+ if(!addressRegions.includes(input.region)){respond(200,{status:'unsupported',groups:[]});return;}
  if(runningAddressRequests>=3){reject(429,'rate_limited',{'Retry-After':'5'});return;}
  runningAddressRequests++;
  try{
-  const result=await (outage?lookupOutage:lookupAddress)(input.region,input);
+  const result=await lookupAddress(input.region,input);
   respond(result.status==='invalid'?400:200,result);
  }finally{runningAddressRequests--;}
 }
@@ -261,10 +253,10 @@ const server=http.createServer({headersTimeout:10000,requestTimeout:15000,keepAl
   if((publicApi||path==='/api/schedule')&&!allowApiRequest(req)){
    res.writeHead(429,{'Retry-After':String(60-Math.floor(Date.now()/1000)%60),'Cache-Control':'no-store'});res.end();return;
   }
-  if(path==='/api/v1/address-queue'||path==='/api/v1/address-outage'){
-   await handleAddress(req,res,url,path.endsWith('-outage'));return;
+  if(path==='/api/v1/address-queue'){await handleAddress(req,res,url);return;}
+  if(path==='/api/v1/address-outage'||path==='/api/v1/address-watch'){
+   res.writeHead(410,{'Cache-Control':'no-store','Connection':'close'});res.end();return;
   }
-  if(path==='/api/v1/address-watch'){await updateAddressWatch(req,res,url);return;}
   if(req.headers['transfer-encoding']||(req.headers['content-length']&&req.headers['content-length']!=='0')){
    res.writeHead(400,{'Connection':'close'});res.end();return;
   }
@@ -274,7 +266,7 @@ const server=http.createServer({headersTimeout:10000,requestTimeout:15000,keepAl
   if(!['GET','HEAD'].includes(req.method)){res.writeHead(405,{'Allow':'GET, HEAD'});res.end();return;}
   if(path==='/api/v1/regions'){
    res.writeHead(200,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'public, max-age=300'});
-   res.end(req.method==='HEAD'?'':JSON.stringify({defaultRegion,regions:regions.map(code=>({code,name:regionNames[code],source:regionalSources[code],addressLookup:addressRegions.includes(code),outageLookup:outageRegions.includes(code)}))}));return;
+   res.end(req.method==='HEAD'?'':JSON.stringify({defaultRegion,regions:regions.map(code=>({code,name:regionNames[code],source:regionalSources[code],addressLookup:addressRegions.includes(code)}))}));return;
   }
   if(path==='/api/v1/schedules'||path==='/api/schedule'){
    const codes=url.searchParams.getAll('region');
@@ -285,7 +277,7 @@ const server=http.createServer({headersTimeout:10000,requestTimeout:15000,keepAl
    }
    const selected=snapshot(region);
    if(path==='/api/v1/schedules'){
-    const generation=JSON.stringify([selected.checkedAt,selected.api.nextRefreshAt]);
+    const generation=JSON.stringify([selected.checkedAt,selected.api.nextRefreshAt,selected.api.refreshIntervalSeconds]);
     let entry=apiCaches.get(region);
     if(entry?.generation!==generation){entry={generation,cache:new Map()};apiCaches.set(region,entry);}
     const result=schedulesResponse(url,selected,{ifNoneMatch:req.headers['if-none-match'],cache:entry.cache});
@@ -316,7 +308,10 @@ function schedulePoll(region,delay){
   refreshTimes.set(region,new Date(started+interval).toISOString());
   const task=poll(region).catch(()=>console.error('Polling failed for '+region)).finally(()=>{
    inFlight.delete(task);
-   schedulePoll(region,Math.max(1000,interval-(Date.now()-started)));
+   const elapsed=Date.now()-started;
+   const delay=intervalFor(region)*1000-elapsed;
+   const pause=(upstreamPauses.get(region)??0)-Date.now();
+   schedulePoll(region,Math.min(2147483647,Math.max(1000,delay,pause)));
   });
   inFlight.add(task);
  },delay));
@@ -325,10 +320,9 @@ function schedulePoll(region,delay){
 async function shutdown(){
  if(stopping)return;
  stopping=true;
- clearInterval(addressTimer);
  for(const timer of timers.values())clearTimeout(timer);
  server.close();
- await Promise.allSettled([...inFlight,addressTask]);
+ await Promise.allSettled(inFlight);
  await telegram.stop();
 }
 process.on('SIGTERM',()=>{void shutdown();});process.on('SIGINT',()=>{void shutdown();});

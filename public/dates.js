@@ -20,6 +20,13 @@ export function currentSlot(now = new Date()) {
 export function outageHours(slots, slot = 0) {
   return slots.reduce((sum, value, i) => sum + (value === false ? Math.max(0, Math.min(1, i + 1 - slot)) / 2 : 0), 0);
 }
+
+export function durationText(minutes) {
+  const hours = Math.floor(minutes / 60), remainder = minutes % 60;
+  if (!hours) return `${remainder} хв`;
+  return remainder ? `${hours} год ${remainder} хв` : `${hours} год`;
+}
+
 export function changedRanges(slots, previous) {
   const ranges=[];
   if(!previous)return ranges;

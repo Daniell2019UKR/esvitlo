@@ -37,8 +37,10 @@ export function schedulesResponse(url, snapshot, options = {}) {
   const fail = (status, error) => ({status,headers:{...headers,'Cache-Control':'no-store'},body:JSON.stringify({error})});
   const group=url.searchParams.get('group');
   const date=url.searchParams.get('date');
+  const include=url.searchParams.get('include');
   const parameters=[...url.searchParams.keys()];
-  if(parameters.some(key=>!['region','date','group','format'].includes(key))||new Set(parameters).size!==parameters.length)return fail(400,'Use unique region, date, group or format parameters');
+  if(parameters.some(key=>!['region','date','group','format','include'].includes(key))||new Set(parameters).size!==parameters.length)return fail(400,'Use unique region, date, group, format or include parameters');
+  if(include!==null&&include!=='previous')return fail(400,'Invalid include; expected previous');
   const format=url.searchParams.get('format')??'compact';
   if(!['compact','slots'].includes(format))return fail(400,'Invalid format; expected compact or slots');
   if (group !== null && !availableGroups(snapshot).includes(group)) return fail(400,'Invalid group for this region');
@@ -55,7 +57,7 @@ export function schedulesResponse(url, snapshot, options = {}) {
   if (group) days=days.map(day=>({...day,groups:{[group]:day.groups[group]??Array(48).fill(null)}}));
   const seconds=Math.max(0,Math.ceil((Date.parse(snapshot.api.nextRefreshAt)-now)/1000))||0;
   const stale=Boolean(snapshot.error || !snapshot.lastSuccess || now-Date.parse(snapshot.lastSuccess)>Math.max(300000,snapshot.api.refreshIntervalSeconds*2500));
-  const key=JSON.stringify([snapshot.region,validDates,date,group,format,stale]);
+  const key=JSON.stringify([snapshot.region,validDates,date,group,format,stale,include]);
   let cached=options.cache?.get(key);
   if(!cached){
   const payload={version:1,format,region:snapshot.region,timeZone:'Europe/Kyiv',generatedAt:snapshot.current.receivedAt,
@@ -63,6 +65,16 @@ export function schedulesResponse(url, snapshot, options = {}) {
     refreshIntervalSeconds:snapshot.api.refreshIntervalSeconds,nextRefreshAt:snapshot.api.nextRefreshAt,
     days:format==='compact'?compactDays(days):days,retainedDates:(snapshot.current.retainedDates??[]).filter(date=>days.some(day=>day.date===date)),
     emergency:snapshot.emergency,source:snapshot.source,dataSource:snapshot.dataSource??snapshot.source};
+  if(include==='previous'){
+    const previousDays=(snapshot.previous?.days??[]).flatMap(day=>{
+      if(!days.some(item=>item.date===day.date)||payload.retainedDates.includes(day.date))return [];
+      const current=snapshot.current.days.find(item=>item.date===day.date);
+      const groups=Object.fromEntries(Object.entries(day.groups)
+        .filter(([name])=>(group===null||group===name)&&Object.hasOwn(current.groups,name)));
+      return Object.keys(groups).length?[{date:day.date,groups}]:[];
+    });
+    payload.previousDays=format==='compact'?compactDays(previousDays):previousDays;
+  }
   const body=JSON.stringify(payload);
   const etag='"'+createHash('sha256').update(body).digest('hex')+'"';
   cached={body,etag};

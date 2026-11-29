@@ -1,6 +1,7 @@
 import { PowerState, shutdownsPages } from './vendor/constants.js';
 import { scheduleDates } from './public/dates.js';
 import {extractEmergency} from './emergency.js';
+import {DtekAccessError} from './transport.js';
 import {standardGroups,isGroup,sortGroups} from './public/regions.js';
 export const groups=standardGroups;
 export function normalize(raw,{onlyPublished=false,includeGroup=()=>true}={}) {
@@ -54,11 +55,12 @@ const revisionOf = schedule => ({
   dataSource:schedule.dataSource??null
 });
 
-export function mergeDtekSchedules(incoming, saved, now = new Date()) {
+export function mergeDtekSchedules(incoming, saved, now = new Date(), pending = {}) {
   const savedDays = saved?.days??[];
   const dates = scheduleDates(now);
   const revisions = {};
   const rejected = [];
+  const candidates = {};
   const incomingRevision = revisionOf(incoming);
   const incomingTime = revisionTime(incomingRevision.sourceUpdatedAt);
   const accepted = incoming.days.filter(day=>{
@@ -77,7 +79,13 @@ export function mergeDtekSchedules(incoming, saved, now = new Date()) {
     }
     const sameRevision = priorTime!==null&&incomingTime===priorTime&&
       (prior.dataSource!==null)===(incomingRevision.dataSource!==null);
-    if (!older&&!weaker&&!(different&&sameRevision)) return true;
+    if (!older&&!weaker&&!(different&&sameRevision)) {
+      if (!different||priorTime!==null||incomingTime!==null) return true;
+      const signature=JSON.stringify([incomingRevision.dataSource,
+        Object.entries(day.groups).sort(([a],[b])=>a.localeCompare(b))]);
+      if(pending[day.date]===signature)return true;
+      candidates[day.date]=signature;
+    }
     rejected.push({date:day.date,incoming:incomingRevision,kept:prior});
     return false;
   });
@@ -89,7 +97,7 @@ export function mergeDtekSchedules(incoming, saved, now = new Date()) {
     saved.revisions?.[day.date]??revisionOf(saved) : incomingRevision;
   const latest = Object.values(revisions).sort((a,b)=>(revisionTime(b.sourceUpdatedAt)??0)-
     (revisionTime(a.sourceUpdatedAt)??0)||Number(a.dataSource!==null)-Number(b.dataSource!==null))[0]??incomingRevision;
-  return {schedule:{days,retainedDates,revisions,...latest},rejected,accepted:accepted.length};
+  return {schedule:{days,retainedDates,revisions,...latest},rejected,accepted:accepted.length,candidates};
 }
 export function extractFact(html) {
   const start=html.search(/(?:DisconSchedule\.)?fact\s*=\s*\{/);
@@ -104,7 +112,7 @@ export function extractFact(html) {
 }
 export async function scrape(region, {proxyUrl, fetchImpl=fetch, browserType} = {}) {
   const dispatcher=proxyUrl?new (await import('undici')).ProxyAgent(proxyUrl):null;
-  const headers={'Cache-Control':'no-cache','Pragma':'no-cache'};
+  const headers={'Cache-Control':'no-cache, no-store, max-age=0','Pragma':'no-cache'};
   const result=(raw,html)=>{
     const emergency=extractEmergency(html);
     let days=[];
@@ -114,15 +122,25 @@ export async function scrape(region, {proxyUrl, fetchImpl=fetch, browserType} = 
   try {
   // The same fact JSON used by upstream; HTTP first avoids a browser for static pages.
   try {
-    const response=await fetchImpl(shutdownsPages[region],{headers,signal:AbortSignal.timeout(30000),...(dispatcher?{dispatcher}:{})});
+    const response=await fetchImpl(shutdownsPages[region],{headers,cache:'no-store',signal:AbortSignal.timeout(30000),...(dispatcher?{dispatcher}:{})});
+    if(response.status===403||response.status===429){
+      const refusal=new DtekAccessError(response);
+      await response.body?.cancel().catch(()=>{});
+      throw refusal;
+    }
     if(response.ok){const html=await response.text();const raw=extractFact(html);if(raw||extractEmergency(html).active===true)return result(raw,html);}
-  }catch{/* Dynamic pages fall back to upstream's Playwright approach. */}
+  }catch(error){
+    if(error instanceof DtekAccessError)throw error;
+    // Dynamic pages fall back to upstream's Playwright approach.
+  }
 
   const chromium=browserType??(await import('playwright')).chromium;
   const browser=await chromium.launch({headless:true,...(proxyUrl?{proxy:{server:proxyUrl}}:{}),...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{})});
   try {
     const page=await browser.newPage({extraHTTPHeaders:headers});
-    await page.goto(shutdownsPages[region],{waitUntil:'load',timeout:45000});
+    const response=await page.goto(shutdownsPages[region],{waitUntil:'load',timeout:45000});
+    const status=response?.status();
+    if(status===403||status===429)throw new DtekAccessError({status,headers:new Headers(response.headers())});
     const initialHtml=await page.content();
     if(extractEmergency(initialHtml).active===true){
       const raw=await page.evaluate(()=>typeof DisconSchedule!=='undefined'?DisconSchedule.fact:null);

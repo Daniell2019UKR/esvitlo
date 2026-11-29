@@ -82,6 +82,5 @@ export function createPush(dataDir,audit){
    if(results.some(result=>result.status==='rejected'))console.warn('FCM delivery failed for one or more topics.');
   }
  };
- push.sendAddress=(token,data)=>messaging.send({token,data,android:{priority:'high',ttl:15*60*1000}});
  return push;
 }
