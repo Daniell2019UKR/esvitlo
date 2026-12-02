@@ -82,7 +82,9 @@ export function schedulesResponse(url, snapshot, options = {}) {
   if(options.cache&&options.cache.size<160)options.cache.set(key,cached);
   }
   const {body,etag}=cached;
-  Object.assign(headers,{'ETag':etag,'Cache-Control':`public, max-age=${stale?0:seconds}${stale?', s-maxage=10':''}, must-revalidate`,'Retry-After':String(seconds)});
+  const browserTtl=stale?0:Math.min(seconds,30);
+  const sharedTtl=stale?10:Math.min(seconds,60);
+  Object.assign(headers,{'ETag':etag,'Cache-Control':`public, max-age=${browserTtl}, s-maxage=${sharedTtl}, must-revalidate`,'Retry-After':String(seconds)});
   const matches=(options.ifNoneMatch??'').split(',').some(value=>value.trim().replace(/^W\//,'')===etag||value.trim()==='*');
   return {status:matches?304:200,headers,body:matches?'':body};
 }

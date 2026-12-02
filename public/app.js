@@ -222,14 +222,17 @@ function renderDay(date, today, now){
 function render(){
  if(!data)return;
  $('#region').textContent=regionNames[data.region]||data.region;$('#source').href=data.source;$('#public-api').href='/api/v1/schedules?region='+data.region;
- $('#notice').textContent=rateLimited?'Сервер просить зачекати. Повторимо перевірку автоматично.':connectionError?'Немає зв’язку із сервером. Показуємо останній збережений графік.':data.error||'';
  const now=new Date();const dates=scheduleDates(now);
  renderEmergency(now);
  const relevant=data.current?.days.some(day=>dates.includes(day.date));
- const stale=!data.lastSuccess||now-new Date(data.lastSuccess)>300000;
- renderMyGroup(dates,now,stale||connectionError||Boolean(data.error));
+ const stale=data.stale||!data.lastSuccess||now-new Date(data.lastSuccess)>Math.max(300000,(data.api?.refreshIntervalSeconds||120)*2500);
+ const saved=stale||connectionError||Boolean(data.error);
+ $('#notice').textContent=rateLimited?'Сервер просить зачекати. Повторимо перевірку автоматично.':
+  relevant&&saved?'Показуємо збережений графік.':connectionError?'Не вдалося завантажити графік. Повторюємо спробу автоматично.':data.error||'';
+ renderMyGroup(dates,now,saved);
  setText('#jump-tomorrow',data.current?.days.some(day=>day.date===dates[1])?'Завтра':'Завтра · очікуємо');
- $('#badge').textContent=data.emergency?.active?outageTitle(data.emergency):connectionError||data.error||stale||!relevant?'Дані не оновлено':data.current?.retainedDates?.some(date=>dates.includes(date))?'Є збережені дані':'Актуальний графік';
+ $('#badge').textContent=data.emergency?.active?outageTitle(data.emergency):!relevant?'Дані не оновлено':
+  saved||data.current?.retainedDates?.some(date=>dates.includes(date))?'Є збережені дані':'Актуальний графік';
  $('#badge').classList.toggle('emergency-badge',data.emergency?.active===true);
  $('#updated').textContent=`Перевірено: ${time(data.checkedAt)} · Отримано: ${time(data.lastSuccess)}`;
  $('#api-status').textContent=data.api?.nextRefreshAt?`Наступна перевірка джерела: ${time(data.api.nextRefreshAt)}. Запити до API читають збережений графік.`:'';
@@ -256,6 +259,14 @@ function refreshIn(ms){
  clearTimeout(refreshTimer);
  refreshTimer=setTimeout(load,ms+Math.random()*3000);
 }
+function savedSchedule(code){
+ if(!isRegion(code))return null;
+ try{
+  const cached=JSON.parse(stored('offline-schedule:'+code)||'null');
+  const dates=scheduleDates();
+  return cached?.region===code&&cached.current?.days?.some(day=>dates.includes(day.date))?cached:null;
+ }catch{return null;}
+}
 async function load(){
  const wait=retryUntil-Date.now();
  if(wait>0){refreshIn(wait);return;}
@@ -281,12 +292,21 @@ async function load(){
    current:payload.days?.length?{days:expandDays(payload.days),retainedDates:payload.retainedDates}:null,
    previous:payload.previousDays?.length?{days:expandDays(payload.previousDays)}:null,
    error:r.ok?payload.error:'Графік поки недоступний.'};
+  if(r.status===503){
+   const cached=savedSchedule(payload.region);
+   if(cached){
+    next.current=cached.current;
+    next.previous=cached.previous;
+    next.lastSuccess=cached.lastSuccess;
+    next.stale=true;
+   }
+  }
   const nextCheck=Date.parse(payload.nextRefreshAt)-Date.now();
   if(Number.isFinite(nextCheck))interval=Math.max(30000,Math.min(nextCheck,120000));
   const legacy=!region;
   if(!region){region=next.region;regionSelect.value=region;}
   restoreGroup(region,legacy,next);
-  if(next.current?.days?.length) {
+  if(r.ok&&next.current?.days?.length) {
    remember('offline-schedule:'+region,JSON.stringify(next));
    remember('offline-default-region',region);
   }
@@ -296,16 +316,12 @@ async function load(){
   connectionError=true;
   if(!data){
    const cachedRegion=region||stored('offline-default-region');
-   if(isRegion(cachedRegion)){
-    try{
-     const cached=JSON.parse(stored('offline-schedule:'+cachedRegion)||'null');
-     if(cached?.region===cachedRegion&&cached.current?.days?.some(day=>scheduleDates().includes(day.date))){
-      region=cachedRegion;regionSelect.value=region;restoreGroup(region,false,cached);data=cached;
-     }
-    }catch{/* Cached schedules may be missing or invalid. */}
+   const cached=savedSchedule(cachedRegion);
+   if(cached){
+    region=cachedRegion;regionSelect.value=region;restoreGroup(region,false,cached);data=cached;
    }
   }
-  if(data)render();else $('#notice').textContent=rateLimited?'Сервер просить зачекати. Повторимо перевірку автоматично.':'Немає зв’язку із сервером. Повторюємо спробу автоматично.';
+  if(data)render();else $('#notice').textContent=rateLimited?'Сервер просить зачекати. Повторимо перевірку автоматично.':'Не вдалося завантажити графік. Повторюємо спробу автоматично.';
  }finally{if(version===requestVersion)refreshIn(interval);}
 }
 load();setInterval(render,30000);

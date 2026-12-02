@@ -37,11 +37,13 @@ try {
   ...rest,...api,days:compactDays(current?.days??[]),retainedDates:current?.retainedDates??[],
   previousDays:compactDays(previous?.days??[])
  });
- await page.route(endpoint,route=>route.fulfill({json:apiFixture(fixture)}));
+ await page.route(endpoint,route=>route.fulfill({json:apiFixture(fixture),headers:{Age:'12','CF-Cache-Status':'HIT'}}));
  await page.goto(process.env.UI_URL||`http://127.0.0.1:${server.address().port}`);
  await page.waitForSelector('.track',{state:'attached'});
  assert.deepEqual(await page.locator('.day-heading h2').allTextContents(),['Сьогодні · 13 листопада','Завтра · 14 листопада']);
  assert.equal(await page.locator('.track').count(),24);
+ assert.equal(await page.locator('#notice').textContent(),'');
+ assert.equal(await page.locator('#badge').textContent(),'Актуальний графік');
  assert.equal(await page.locator('.now').count(),12);
  assert.equal(await page.locator('.change-outline').count(),96);
  assert.equal(await page.locator('.change-outline').first().evaluate(el=>getComputedStyle(el).borderTopStyle),'solid');
@@ -168,6 +170,13 @@ try {
  await page.waitForFunction(()=>!document.querySelector('#notice').textContent.includes('Сервер просить'));
  assert.equal(limitedRequests,2);
  await page.unroute(endpoint,limitedRoute);
+ const unavailableRoute=route=>route.fulfill({status:503,json:{region:'o',source:fixture.source,emergency:fixture.emergency}});
+ await page.route(endpoint,unavailableRoute);
+ await page.reload();
+ await page.getByText('Показуємо збережений графік.').waitFor();
+ assert.ok(await page.locator('.track').count());
+ assert.equal(await page.locator('#badge').textContent(),'Є збережені дані');
+ await page.unroute(endpoint,unavailableRoute);
  if(!process.env.UI_URL){
   await page.waitForFunction(()=>Boolean(navigator.serviceWorker.controller));
   const response=await page.request.get(new URL('/manifest.webmanifest',page.url()).href);
@@ -176,7 +185,7 @@ try {
   await page.context().setOffline(true);
   await page.reload();
   await page.waitForSelector('.track',{state:'attached'});
-  assert.match(await page.locator('#notice').textContent(),/останній збережений графік/);
+  assert.equal(await page.locator('#notice').textContent(),'Показуємо збережений графік.');
   assert.equal(await page.locator('#group').inputValue(),'2.1');
   await page.context().setOffline(false);
  }

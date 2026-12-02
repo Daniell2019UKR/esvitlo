@@ -11,6 +11,8 @@ test('cached API filters group/date without mutating saved state and publishes r
  assert.equal(json.format,'compact');
  assert.deepEqual(json.days[0].schedules,[{groups:['1.1'],off:[['00:00','24:00']]}]);
  assert.equal(json.refreshIntervalSeconds,120);assert.equal(result.headers['Retry-After'],'120');
+ assert.equal(result.headers['Cache-Control'],'public, max-age=30, s-maxage=60, must-revalidate');
+ assert.equal(request('',snapshot,{now:now+115000}).headers['Cache-Control'],'public, max-age=5, s-maxage=5, must-revalidate');
  assert.equal(snapshot.current.days.length,2);
 });
 test('API handles validation, missing dates, missing source data and stale cache',()=>{
