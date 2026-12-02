@@ -250,7 +250,8 @@ const server=http.createServer({headersTimeout:10000,requestTimeout:15000,keepAl
   const publicApi=path==='/api/v1/schedules'||path==='/api/v1/regions';
   if(publicApi)res.setHeader('Access-Control-Allow-Origin','*');
   if((publicApi||path==='/api/schedule')&&!allowApiRequest(req)){
-   res.writeHead(429,{'Retry-After':String(60-Math.floor(Date.now()/1000)%60),'Cache-Control':'no-store'});res.end();return;
+   res.writeHead(429,{'Retry-After':String(60-Math.floor(Date.now()/1000)%60),'Cache-Control':'no-store',
+    ...(publicApi?{'Access-Control-Expose-Headers':'Retry-After'}:{})});res.end();return;
   }
   if(path==='/api/v1/address-queue'){await handleAddress(req,res,url);return;}
   if(path==='/api/v1/address-outage'||path==='/api/v1/address-watch'){

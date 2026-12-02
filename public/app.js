@@ -3,6 +3,7 @@ import {scheduleDates, currentSlot, outageHours, durationText, changedRanges} fr
 
 const $=s=>document.querySelector(s);
 let data, region='', filter='', connectionError=false, requestVersion=0;
+let retryUntil=0, refreshTimer, rateLimited=false;
 const collapsedRows=new Set();
 let favorites=[];
 const favoriteList=$('#favorites');
@@ -221,7 +222,7 @@ function renderDay(date, today, now){
 function render(){
  if(!data)return;
  $('#region').textContent=regionNames[data.region]||data.region;$('#source').href=data.source;$('#public-api').href='/api/v1/schedules?region='+data.region;
- $('#notice').textContent=connectionError?'Немає зв’язку із сервером. Показуємо останній збережений графік.':data.error||'';
+ $('#notice').textContent=rateLimited?'Сервер просить зачекати. Повторимо перевірку автоматично.':connectionError?'Немає зв’язку із сервером. Показуємо останній збережений графік.':data.error||'';
  const now=new Date();const dates=scheduleDates(now);
  renderEmergency(now);
  const relevant=data.current?.days.some(day=>dates.includes(day.date));
@@ -242,13 +243,46 @@ function render(){
  $('#chart').replaceChildren(...dates.map((date,i)=>renderDay(date,i===0,now)));
  if(focused)document.querySelector(`[aria-controls="${CSS.escape(focused)}"]`)?.focus({preventScroll:true});
 }
+const minuteIndex=time=>Number(time.slice(0,2))*2+Number(time.slice(3))/30;
+function expandDays(days=[]){
+ return days.map(({date,schedules})=>({date,groups:Object.fromEntries(schedules.flatMap(profile=>{
+  const slots=Array(48).fill(true);
+  for(const [start,end] of profile.off)slots.fill(false,minuteIndex(start),minuteIndex(end));
+  for(const [start,end] of profile.unknown??[])slots.fill(null,minuteIndex(start),minuteIndex(end));
+  return profile.groups.map(group=>[group,slots]);
+ }))}));
+}
+function refreshIn(ms){
+ clearTimeout(refreshTimer);
+ refreshTimer=setTimeout(load,ms+Math.random()*3000);
+}
 async function load(){
+ const wait=retryUntil-Date.now();
+ if(wait>0){refreshIn(wait);return;}
  const version=++requestVersion;
+ let interval=30000;
  try{
-  const r=await fetch('/api/schedule'+(region?'?region='+encodeURIComponent(region):''));
-  if(!r.ok)throw Error('Schedule unavailable');
-  const next=await r.json();
+  const params=new URLSearchParams();
+  if(region)params.set('region',region);
+  params.set('include','previous');
+  const r=await fetch('/api/v1/schedules?'+params);
   if(version!==requestVersion)return;
+  rateLimited=r.status===429;
+  if(rateLimited){
+   interval=Math.max(1000,(Number(r.headers.get('Retry-After'))||60)*1000);
+   retryUntil=Date.now()+interval;
+   throw Error('Rate limited');
+  }
+  if(!r.ok&&r.status!==503)throw Error('Schedule unavailable');
+  const payload=await r.json();
+  if(version!==requestVersion)return;
+  const next={...payload,
+   api:{refreshIntervalSeconds:payload.refreshIntervalSeconds,nextRefreshAt:payload.nextRefreshAt},
+   current:payload.days?.length?{days:expandDays(payload.days),retainedDates:payload.retainedDates}:null,
+   previous:payload.previousDays?.length?{days:expandDays(payload.previousDays)}:null,
+   error:r.ok?payload.error:'Графік поки недоступний.'};
+  const nextCheck=Date.parse(payload.nextRefreshAt)-Date.now();
+  if(Number.isFinite(nextCheck))interval=Math.max(30000,Math.min(nextCheck,120000));
   const legacy=!region;
   if(!region){region=next.region;regionSelect.value=region;}
   restoreGroup(region,legacy,next);
@@ -271,9 +305,9 @@ async function load(){
     }catch{/* Cached schedules may be missing or invalid. */}
    }
   }
-  if(data)render();else $('#notice').textContent='Немає зв’язку із сервером. Повторюємо спробу автоматично.';
- }
+  if(data)render();else $('#notice').textContent=rateLimited?'Сервер просить зачекати. Повторимо перевірку автоматично.':'Немає зв’язку із сервером. Повторюємо спробу автоматично.';
+ }finally{if(version===requestVersion)refreshIn(interval);}
 }
-load();setInterval(load,15000);setInterval(render,30000);
+load();setInterval(render,30000);
 window.addEventListener('online',()=>void load());
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});

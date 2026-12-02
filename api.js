@@ -49,7 +49,7 @@ export function schedulesResponse(url, snapshot, options = {}) {
   let days=(snapshot.current?.days??[]).filter(day=>validDates.includes(day.date));
   if (!days.length) {
     const result=fail(503,'No saved schedule for today or tomorrow');
-    result.body=JSON.stringify({error:'No saved schedule for today or tomorrow',region:snapshot.region,source:snapshot.source,emergency:snapshot.emergency,nextRefreshAt:snapshot.api.nextRefreshAt});
+    result.body=JSON.stringify({error:'No saved schedule for today or tomorrow',region:snapshot.region,source:snapshot.source,emergency:snapshot.emergency,nextRefreshAt:snapshot.api.nextRefreshAt,telegramEnabled:snapshot.telegramEnabled,telegramUsername:snapshot.telegramUsername});
     return result;
   }
   if (date) days=days.filter(day=>day.date===date);
@@ -64,7 +64,8 @@ export function schedulesResponse(url, snapshot, options = {}) {
     checkedAt:snapshot.checkedAt,lastSuccess:snapshot.lastSuccess,stale,error:snapshot.error,
     refreshIntervalSeconds:snapshot.api.refreshIntervalSeconds,nextRefreshAt:snapshot.api.nextRefreshAt,
     days:format==='compact'?compactDays(days):days,retainedDates:(snapshot.current.retainedDates??[]).filter(date=>days.some(day=>day.date===date)),
-    emergency:snapshot.emergency,source:snapshot.source,dataSource:snapshot.dataSource??snapshot.source};
+    emergency:snapshot.emergency,source:snapshot.source,dataSource:snapshot.dataSource??snapshot.source,
+    telegramEnabled:snapshot.telegramEnabled,telegramUsername:snapshot.telegramUsername};
   if(include==='previous'){
     const previousDays=(snapshot.previous?.days??[]).flatMap(day=>{
       if(!days.some(item=>item.date===day.date)||payload.retainedDates.includes(day.date))return [];
@@ -81,7 +82,7 @@ export function schedulesResponse(url, snapshot, options = {}) {
   if(options.cache&&options.cache.size<160)options.cache.set(key,cached);
   }
   const {body,etag}=cached;
-  Object.assign(headers,{'ETag':etag,'Cache-Control':`public, max-age=${stale?0:seconds}, must-revalidate`,'Retry-After':String(seconds)});
+  Object.assign(headers,{'ETag':etag,'Cache-Control':`public, max-age=${stale?0:seconds}${stale?', s-maxage=10':''}, must-revalidate`,'Retry-After':String(seconds)});
   const matches=(options.ifNoneMatch??'').split(',').some(value=>value.trim().replace(/^W\//,'')===etag||value.trim()==='*');
   return {status:matches?304:200,headers,body:matches?'':body};
 }

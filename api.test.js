@@ -22,6 +22,7 @@ test('API handles validation, missing dates, missing source data and stale cache
  const stale=request('',{...snapshot,error:'Upstream unavailable'});
  assert.equal(stale.status,200);assert.equal(JSON.parse(stale.body).stale,true);
  assert.match(stale.headers['Cache-Control'],/max-age=0/);
+ assert.match(stale.headers['Cache-Control'],/s-maxage=10/);
 });
 
 test('slots opt-in preserves the original group arrays and has its own ETag',()=>{

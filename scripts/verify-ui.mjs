@@ -2,6 +2,7 @@ import {chromium} from 'playwright';
 import assert from 'node:assert/strict';
 import {mkdir,readFile} from 'node:fs/promises';
 import http from 'node:http';
+import {compactDays} from '../api.js';
 
 const server=http.createServer(async(req,res)=>{
  try {
@@ -31,7 +32,12 @@ try {
   api:{refreshIntervalSeconds:120,nextRefreshAt:'2026-11-13T20:17:00Z',endpoint:'/api/v1/schedules'},
   telegramEnabled:true,telegramUsername:'dtekschedule_bot',
   checkedAt:'2026-11-13T20:15:00Z',lastSuccess:'2026-11-13T20:15:00Z'};
- await page.route(/\/api\/schedule(?:\?.*)?$/,route=>route.fulfill({json:fixture}));
+ const endpoint=/\/api\/v1\/schedules(?:\?.*)?$/;
+ const apiFixture=({current,previous,api,...rest})=>({
+  ...rest,...api,days:compactDays(current?.days??[]),retainedDates:current?.retainedDates??[],
+  previousDays:compactDays(previous?.days??[])
+ });
+ await page.route(endpoint,route=>route.fulfill({json:apiFixture(fixture)}));
  await page.goto(process.env.UI_URL||`http://127.0.0.1:${server.address().port}`);
  await page.waitForSelector('.track',{state:'attached'});
  assert.deepEqual(await page.locator('.day-heading h2').allTextContents(),['Сьогодні · 13 листопада','Завтра · 14 листопада']);
@@ -134,7 +140,7 @@ try {
  await page.setViewportSize({width:800,height:900});
  await page.locator('#today .day-chart').screenshot({path:'artifacts/mobile-outline-corners.png'});
  assert.deepEqual(errors,[]);
- await page.route('**/api/schedule?region=k',route=>route.fulfill({json:{...fixture,region:'k',source:'https://www.dtek-kem.com.ua/ua/shutdowns',current:null,previous:null,emergency:{active:false}}}));
+ await page.route('**/api/v1/schedules?region=k&include=previous',route=>route.fulfill({status:503,json:apiFixture({...fixture,region:'k',source:'https://www.dtek-kem.com.ua/ua/shutdowns',current:null,previous:null,emergency:{active:false}})}));
  await page.selectOption('#region-select','k');
  await page.waitForSelector('#today .empty');
  assert.equal(await page.locator('#region').textContent(),'Київ');
@@ -145,11 +151,28 @@ try {
  await page.selectOption('#region-select','o');
  await page.waitForSelector('.track',{state:'attached'});
  assert.equal(await page.locator('#group').inputValue(),'2.1');
+ let limitedRequests=0;
+ const limitedRoute=async route=>{
+  limitedRequests++;
+  if(limitedRequests===1)await route.fulfill({status:429,headers:{'Retry-After':'20'}});
+  else await route.fulfill({json:apiFixture(fixture)});
+ };
+ await page.route(endpoint,limitedRoute);
+ await page.evaluate(()=>window.dispatchEvent(new Event('online')));
+ await page.getByText('Сервер просить зачекати. Повторимо перевірку автоматично.').waitFor();
+ assert.ok(await page.locator('.track').count());
+ await page.clock.runFor(10000);
+ assert.equal(limitedRequests,1);
+ await page.clock.setFixedTime(new Date('2026-11-13T22:00:23Z'));
+ await page.clock.runFor(13000);
+ await page.waitForFunction(()=>!document.querySelector('#notice').textContent.includes('Сервер просить'));
+ assert.equal(limitedRequests,2);
+ await page.unroute(endpoint,limitedRoute);
  if(!process.env.UI_URL){
   await page.waitForFunction(()=>Boolean(navigator.serviceWorker.controller));
   const response=await page.request.get(new URL('/manifest.webmanifest',page.url()).href);
   assert.equal((await response.json()).display,'standalone');
-  await page.unroute(/\/api\/schedule(?:\?.*)?$/);
+  await page.unroute(endpoint);
   await page.context().setOffline(true);
   await page.reload();
   await page.waitForSelector('.track',{state:'attached'});

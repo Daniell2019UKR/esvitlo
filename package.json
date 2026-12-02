@@ -1,1 +1,1 @@
-{"name":"esvitlo","private":true,"type":"module","scripts":{"start":"node --env-file-if-exists=.env server.js","test":"node --test"},"dependencies":{"firebase-admin":"^13.10.0","playwright":"1.56.1","undici":"7.30.2"},"overrides":{"uuid":"11.1.1"},"engines":{"node":">=24"}}
+{"name":"esvitlo","private":true,"type":"module","scripts":{"start":"node --env-file-if-exists=.env server.js","test":"node --test"},"dependencies":{"firebase-admin":"^13.10.0","playwright":"1.56.1","undici":"7.30.2"},"overrides":{"uuid":"11.1.1","websocket-driver":"0.8.3"},"engines":{"node":">=24"}}
