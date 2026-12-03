@@ -3,7 +3,7 @@ import {mkdir,readFile,writeFile,rename} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {noticeType} from './notification-types.js';
-import {scheduleDates} from './public/dates.js';
+import {changedRanges,scheduleDates} from './public/dates.js';
 import {renderScheduleImage} from './schedule-image.js';
 import {dueOutage} from './reminders.js';
 
@@ -23,6 +23,43 @@ const notificationLabels={
  emergency:'Екстрені відключення',clearance:'Зняття попередження',reminder:'Нагадування до відключення',
  restoration:'Нагадування до відновлення'
 };
+const viewLabels={intervals:'Інтервали',chart:'Погодинна шкала'};
+const viewKeyboard={inline_keyboard:Object.entries(viewLabels).map(([view,label])=>[{text:label,callback_data:'view:'+view}])};
+const setupNotifications={inline_keyboard:[
+ [{text:'Зі звуком',callback_data:'setup:sound'},{text:'Без звуку',callback_data:'setup:silent'}],
+ [{text:'Без сповіщень',callback_data:'setup:off'}]
+]};
+const clock=slot=>String(Math.floor(slot/2)).padStart(2,'0')+':'+(slot%2?'30':'00');
+
+function intervalMessage({day,previousDay,selectedGroups,emergency,caption},link){
+ const groups=selectedGroups.length?selectedGroups:sortGroups(Object.keys(day.groups));
+ const heading=link&&caption.endsWith(link)?caption.slice(0,-link.length):caption;
+ const alert=emergency?.active?'⚠ '+outageHeading(emergency.kind)+'\n'+(emergency.stale?'Збережене повідомлення. ':'')+noticeText(emergency).slice(0,460):'';
+ const suffix='\n\nРешта інтервалів доступна на сайті або в режимі «Погодинна шкала».';
+ let body=[heading,alert].filter(Boolean).join('\n\n');
+ for(const group of groups){
+  const slots=day.groups[group];
+  const lines=[];
+  if(!slots)lines.push('Немає даних');
+  else{
+   for(let start=0;start<slots.length;){
+    const value=slots[start];
+    let end=start+1;
+    while(end<slots.length&&slots[end]===value)end++;
+    if(value!==true||groups.length===1)lines.push(clock(start)+'–'+clock(end)+' · '+(
+     value===null?'Немає даних':value?'Світло є':'Світла немає'));
+    start=end;
+   }
+   if(!lines.length)lines.push('Без відключень');
+   for(const {start,end,state} of changedRanges(slots,previousDay?.groups[group]))lines.push(clock(start)+'–'+clock(end)+' · '+(
+    state===false?'Додано відключення':state===true?'Скасовано відключення':'Дані зникли'));
+  }
+  const block='\n\nЧерга '+group+'\n'+lines.join('\n');
+  if(body.length+block.length+suffix.length+link.length>4096){body+=suffix;break;}
+  body+=block;
+ }
+ return body+link;
+}
 const reminderTypes=['reminder','restoration'];
 const minutesList=value=>(Array.isArray(value)?value:[value]).filter(minutes=>Number.isInteger(minutes)&&minutes>=1&&minutes<=180);
 const leadsFor=(sub,place,type)=>minutesList(type==='reminder'?place.lead??sub.reminderLead:place.restore??sub.restorationLead);
@@ -292,7 +329,8 @@ export async function createTelegram({token,dataDir,getSnapshot,lookupAddress,au
    state.queue=state.queue.filter(event=>event.chat!==chat||!(event.type==='photo'||event.regionNotice));
   }
   subscription.region=code;
-  const text='Регіон: '+regionNames[code]+'. Оберіть чергу.';
+  if(subscription.setup)subscription.setup='group';
+  const text=(subscription.setup?'Крок 2 з 4. ':'')+regionNames[code]+' · оберіть чергу.';
   if(chooserMessageId!==null)enqueue({type:'edit',chat,messageId:chooserMessageId,text,replyMarkup:{inline_keyboard:[]}});
   message(chat,text,{replyMarkup:keyboard(subscription)});
  }
@@ -300,13 +338,31 @@ export async function createTelegram({token,dataDir,getSnapshot,lookupAddress,au
   if(value==='Усі групи'||value.toLowerCase()==='all')subscription.groups=[];
   else if(groupsFor(subscription).includes(value))subscription.groups=[value];
   else {message(chat,'Оберіть групу кнопкою або напишіть /group 1.1.',{replyMarkup:keyboard(subscription)});return;}
-  subscription.enabled=true;
+  if(!subscription.setup)subscription.enabled=true;
   // Remove obsolete schedules queued for a previously selected group.
   state.queue=state.queue.filter(event=>event.chat!==chat||event.type!=='photo');
-  const confirmation=`Збережено: ${subscription.groups.length?`група ${subscription.groups.join(', ')}`:'усі групи'}. Надсилатиму зміни графіка картинками.`;
+  const confirmation=`Збережено: ${subscription.groups.length?`група ${subscription.groups.join(', ')}`:'усі групи'}.`;
   if(chooserMessageId!==null)enqueue({type:'edit',chat,messageId:chooserMessageId,text:confirmation,replyMarkup:{inline_keyboard:[]}});
   else message(chat,confirmation,subscription.shared?{}:{replyMarkup:{remove_keyboard:true}});
-  enqueueSchedule(chat,subscription,getSnapshot(regionOf(subscription)));
+  if(subscription.setup){
+   subscription.setup='view';
+   showView(chat,subscription);
+  }else enqueueSchedule(chat,subscription,getSnapshot(regionOf(subscription)));
+ }
+ function showView(chat,subscription,view,messageId){
+  if(Object.hasOwn(viewLabels,view)){
+   subscription.view=view;
+   const text='Вигляд графіка · '+viewLabels[view];
+   if(messageId!=null)enqueue({type:'edit',chat,messageId,text,replyMarkup:{inline_keyboard:[]}});
+   else message(chat,text);
+   if(subscription.setup==='view'){
+    subscription.setup='notifications';
+    message(chat,'Крок 4 з 4. Як надсилати сповіщення?',{replyMarkup:setupNotifications});
+   }else if(subscription.groups!==null)enqueueSchedule(chat,subscription,getSnapshot(regionOf(subscription)));
+  }else{
+   const current=viewLabels[subscription.view]??viewLabels.intervals;
+   message(chat,(subscription.setup==='view'?'Крок 3 з 4. ':'')+'Оберіть вигляд графіка. Зараз: '+current+'.',{replyMarkup:viewKeyboard});
+  }
  }
  function notificationSettings(chat,subscription,action,messageId){
   const [type,mode]=action?.split(':').slice(1)??[];
@@ -331,7 +387,7 @@ export async function createTelegram({token,dataDir,getSnapshot,lookupAddress,au
    else enqueueSchedule(chat,saved,getSnapshot(regionOf(saved)));
    return;
   }
-  if(callback?!/^(group|region|notify):/.test(text):!['/region','/group','/stop','/notifications'].includes(command))return;
+  if(callback?!/^(group|region|notify|view):/.test(text):!['/region','/group','/stop','/notifications','/view'].includes(command))return;
   const actor=callback?.from??update.message?.from;
   let allowed=false;
   if(!actor?.is_bot&&Number.isSafeInteger(actor?.id)&&(callback||!incoming.sender_chat)){
@@ -356,9 +412,11 @@ export async function createTelegram({token,dataDir,getSnapshot,lookupAddress,au
    answer();
    if(text.startsWith('region:'))chooseRegion(chat,saved,code,incoming.message_id??null);
    else if(text.startsWith('notify:'))notificationSettings(chat,saved,text,incoming.message_id);
+   else if(text.startsWith('view:'))showView(chat,saved,code,incoming.message_id);
    else selectGroup(chat,saved,value,incoming.message_id??null);
   }else if(command==='/region')chooseRegion(chat,saved,args[0]);
   else if(command==='/notifications')notificationSettings(chat,saved);
+  else if(command==='/view')showView(chat,saved,args[0]);
   else if(command==='/stop'){
    saved.enabled=false;
    state.queue=state.queue.filter(event=>event.chat!==chat||!(event.type==='photo'||event.regionNotice));
@@ -388,7 +446,20 @@ export async function createTelegram({token,dataDir,getSnapshot,lookupAddress,au
      const key=String(chat);
      const subscription=state.subscriptions[key]??={groups:null,enabled:false};
      if(update.callback_query)enqueue({type:'callback',chat:key,callbackId:update.callback_query.id});
-     if(update.callback_query&&text.startsWith('region:')) {
+     if(update.callback_query&&text.startsWith('setup:')&&subscription.setup==='notifications') {
+      const mode=text.slice(6);
+      if(Object.hasOwn(modeLabels,mode)){
+       delete subscription.setup;
+       subscription.enabled=mode!=='off';
+       if(subscription.enabled)subscription.notificationModes=Object.fromEntries(Object.keys(notificationLabels).map(type=>[type,mode]));
+       enqueue({type:'edit',chat:key,messageId:incoming.message_id,text:'Налаштування збережено. Сповіщення · '+modeLabels[mode]+'.',replyMarkup:{inline_keyboard:[]}});
+       enqueueSchedule(key,subscription,getSnapshot(regionOf(subscription)));
+      }
+     } else if(update.callback_query&&text.startsWith('view:')) {
+      showView(key,subscription,text.slice(5),incoming.message_id);
+     } else if(command==='/view') {
+      showView(key,subscription,args[0]);
+     } else if(update.callback_query&&text.startsWith('region:')) {
       chooseRegion(key,subscription,text.slice(7),incoming.message_id??null);
      } else if(command==='/region') {
       chooseRegion(key,subscription,args[0]);
@@ -439,13 +510,22 @@ export async function createTelegram({token,dataDir,getSnapshot,lookupAddress,au
       const [,region,group]=text.split(':');
       if(region===regionOf(subscription)&&groupsFor(subscription).includes(group))selectGroup(key,subscription,group,incoming.message_id);
      } else if(command==='/stop') {
+      delete subscription.setup;
       subscription.enabled=false;
       state.queue=state.queue.filter(event=>event.chat!==key||event.type==='callback');
       message(key,'Сповіщення вимкнено. /start — увімкнути знову.',{replyMarkup:{remove_keyboard:true}});
      } else if(command==='/start') {
-      subscription.enabled=true;
-      message(key,subscription.groups===null?'Вітаю! Оберіть свою групу. Я запам’ятаю її та надсилатиму оновлені графіки картинками.':`Вітаю! Ваша група: ${subscription.groups.length?subscription.groups.join(', '):'усі'}. Сповіщення увімкнено.`,{replyMarkup:subscription.groups===null?keyboard(subscription):{remove_keyboard:true}});
-      if(subscription.groups!==null)enqueueSchedule(key,subscription,getSnapshot(regionOf(subscription)));
+      if(subscription.setup==='group')chooseRegion(key,subscription,regionOf(subscription));
+      else if(subscription.setup==='view')showView(key,subscription);
+      else if(subscription.setup==='notifications')message(key,'Крок 4 з 4. Як надсилати сповіщення?',{replyMarkup:setupNotifications});
+      else if(subscription.groups===null){
+       subscription.setup='region';
+       message(key,'Вітаю в єСвітло! Крок 1 з 4. Оберіть регіон.',{replyMarkup:regionKeyboard});
+      }else{
+       subscription.enabled=true;
+       message(key,'Ваша група: '+(subscription.groups.join(', ')||'усі')+'. Сповіщення увімкнено.',{replyMarkup:{remove_keyboard:true}});
+       enqueueSchedule(key,subscription,getSnapshot(regionOf(subscription)));
+      }
      } else if(command==='/group') {
       if(args.length)selectGroup(key,subscription,args.join(' '));
       else message(key,`Оберіть групу.${subscription.groups!==null?` Зараз: ${subscription.groups.length?subscription.groups.join(', '):'усі групи'}.`:''}`,{replyMarkup:keyboard(subscription)});
@@ -453,7 +533,7 @@ export async function createTelegram({token,dataDir,getSnapshot,lookupAddress,au
       if(subscription.groups===null)message(key,'Спочатку оберіть свою групу.',{replyMarkup:keyboard(subscription)});
       else enqueueSchedule(key,subscription,getSnapshot(regionOf(subscription)));
      } else if(groupsFor(subscription).includes(text)||text==='Усі групи')selectGroup(key,subscription,text);
-     else message(key,'/region — обрати регіон\n/group — обрати групу\n/schedule — отримати графіки\n/notifications — налаштувати сповіщення\n/stop — вимкнути сповіщення',{replyMarkup:subscription.groups===null?keyboard(subscription):{remove_keyboard:true}});
+     else message(key,'/region — обрати регіон\n/group — обрати групу\n/schedule — отримати графіки\n/view — змінити вигляд графіка\n/notifications — налаштувати сповіщення\n/stop — вимкнути сповіщення',{replyMarkup:subscription.groups===null?keyboard(subscription):{remove_keyboard:true}});
     }
     // Offset and command effects are committed together, before acknowledging updates.
     state.offset=update.update_id+1;
@@ -506,6 +586,10 @@ export async function createTelegram({token,dataDir,getSnapshot,lookupAddress,au
   if(event.type==='callback')return api('answerCallbackQuery',{callback_query_id:event.callbackId,...(event.text?{text:event.text,show_alert:true}:{})});
   if(event.type==='edit')return api('editMessageText',{chat_id:event.chat,message_id:event.messageId,text:event.text,reply_markup:event.replyMarkup});
   if(event.type==='message')return api('sendMessage',{chat_id:event.chat,text:event.text.slice(0,4096),...(mode==='silent'?{disable_notification:true}:{}),...(event.replyMarkup?{reply_markup:event.replyMarkup}:{})});
+  if(state.subscriptions[event.chat]?.view!=='chart'){
+   return api('sendMessage',{chat_id:event.chat,text:intervalMessage(event,link),
+    link_preview_options:{is_disabled:true},...(mode==='silent'?{disable_notification:true}:{})});
+  }
   const image=await renderImage({day:event.day,previousDay:event.previousDay,selectedGroups:event.selectedGroups,region:event.region,emergency:event.emergency,now:now()});
   const body=new FormData();body.append('chat_id',event.chat);body.append('caption',event.caption.slice(0,1024));
   if(mode==='silent')body.append('disable_notification','true');
@@ -555,7 +639,7 @@ export async function createTelegram({token,dataDir,getSnapshot,lookupAddress,au
     try {
      const identity=await api('getMe',{});
      await locked(async()=>{state.username=identity.username||null;await persist();});
-     await api('setMyCommands',{commands:[{command:'start',description:'Увімкнути сповіщення'},{command:'region',description:'Обрати регіон'},{command:'group',description:'Обрати свою групу'},{command:'schedule',description:'Графіки на сьогодні та завтра'},{command:'notifications',description:'Налаштувати типи та звук сповіщень'},{command:'reminder',description:'Нагадування до відключення'},{command:'restore',description:'Нагадування до відновлення світла'},{command:'address',description:'Знайти чергу за адресою'},{command:'stop',description:'Вимкнути сповіщення'}]});
+     await api('setMyCommands',{commands:[{command:'start',description:'Почати або увімкнути сповіщення'},{command:'region',description:'Обрати регіон'},{command:'group',description:'Обрати свою групу'},{command:'schedule',description:'Графіки на сьогодні та завтра'},{command:'view',description:'Змінити вигляд графіка'},{command:'notifications',description:'Налаштувати типи та звук сповіщень'},{command:'reminder',description:'Нагадування до відключення'},{command:'restore',description:'Нагадування до відновлення світла'},{command:'address',description:'Знайти чергу за адресою'},{command:'stop',description:'Вимкнути сповіщення'}]});
      commandsReady=true;
     } catch {if(running)console.warn('Telegram bot identity unavailable; will retry (credentials omitted).');}
    }

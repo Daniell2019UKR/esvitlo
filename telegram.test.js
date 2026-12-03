@@ -24,7 +24,7 @@ const snapshot=()=>({region:'o',current:{days:[day(),day('2026-11-14')]},previou
 const incoming=(id,text,chat=42)=>({update_id:id,message:{chat:{id:chat,type:'private'},text}});
 
 test('regional alerts and graph requests stay within the selected region',async t=>{
- const f=await setup(t,{getSnapshot:region=>({...snapshot(),region})});
+ const f=await setup(t,{chart:true,getSnapshot:region=>({...snapshot(),region})});
  f.setUpdates([incoming(1,'/group 1.1',42),incoming(2,'/region k',43),incoming(3,'/group 1.1',43)]);
  await f.bot.pollOnce({timeout:0});
  assert.deepEqual(f.images.map(image=>image.region),['o','o','k','k']);
@@ -139,12 +139,24 @@ async function setup(t,options={}) {
   return {ok:true,json:async()=>({ok:true,result:method==='getMe'?{username:'test_bot'}:{message_id:1}})};
  };
  const base={token:'test-token',dataDir:dir,getSnapshot:snapshot,fetchImpl,renderImage:async options=>{images.push(options);return Buffer.from('png');},now:()=>fixedNow,chatIds:'',initialGroups:'',...options};
- const bot=await createTelegram(base);t.after(()=>bot.stop());
+ let bot=await createTelegram(base);
+ if(options.chart){
+  const file=join(dir,'telegram.json');
+  const saved=JSON.parse(await readFile(file,'utf8'));
+  for(const chat of ['42','43','-123','-456']){
+   const sub=saved.subscriptions[chat]??={groups:null,enabled:false};
+   sub.view='chart';
+  }
+  await bot.stop();
+  await writeFile(file,JSON.stringify(saved));
+  bot=await createTelegram(base);
+ }
+ t.after(()=>bot.stop());
  return {bot,dir,calls,images,base,setUpdates:value=>{updates=value;},setFailure:value=>{failure=value;}};
 }
 
 test('notification preferences silence photos and suppress operator alerts without affecting manual requests',async t=>{
- const f=await setup(t);
+ const f=await setup(t,{chart:true});
  const click=(id,data)=>({update_id:id,callback_query:{id:`settings-${id}`,data,message:{chat:{id:42,type:'private'},message_id:77}}});
  f.setUpdates([incoming(1,'/group 1.1'),incoming(2,'/notifications'),click(3,'notify:schedule:silent'),click(4,'notify:unplanned:off')]);
  await f.bot.pollOnce({timeout:0});
@@ -164,7 +176,7 @@ test('notification preferences silence photos and suppress operator alerts witho
 });
 
 test('group members can request graphs but only current admins can change the shared queue',async t=>{
- const f=await setup(t);
+ const f=await setup(t,{chart:true});
  const chat={id:-123,type:'supergroup'};
  const msg=(id,user,text)=>({update_id:id,message:{chat,from:{id:user},text}});
  const click=(id,user,data)=>({update_id:id,callback_query:{id:`cb-${id}`,from:{id:user},data,message:{chat,message_id:99}}});
@@ -184,7 +196,7 @@ test('group members can request graphs but only current admins can change the sh
 
 test('shared chat switches operator queues and rejects buttons from the previous region',async t=>{
  const kyiv={region:'k',current:{days:[{date:'2026-11-13',groups:{'60.1':Array(48).fill(true)}}],retainedDates:['2026-11-13']}};
- const f=await setup(t,{getSnapshot:region=>region==='k'?kyiv:snapshot()});
+ const f=await setup(t,{chart:true,getSnapshot:region=>region==='k'?kyiv:snapshot()});
  const chat={id:-456,type:'supergroup'};
  const msg=(id,user,text)=>({update_id:id,message:{chat,from:{id:user},text}});
  const click=(id,data)=>({update_id:id,callback_query:{id:`cb-${id}`,from:{id:10},data,message:{chat,message_id:99}}});
@@ -215,27 +227,27 @@ test('bot username recovers after a failed startup identity request without rest
  await f.bot.stop();
 });
 
-test('first start prompts group, selection persists with update offset across restart',async t=>{
+test('onboarding resumes the saved step after restart and deduplicates updates',async t=>{
  const f=await setup(t);
- f.setUpdates([incoming(100,'/start')]);await f.bot.pollOnce({timeout:0});
+ f.setUpdates([incoming(100,'/start'),incoming(101,'/region o'),incoming(102,'1.1')]);
+ await f.bot.pollOnce({timeout:0});
  assert.equal(f.images.length,0);
- assert.match(f.calls.find(call=>call.method==='sendMessage').payload.text,/Оберіть свою групу/);
- assert.equal(f.calls.find(call=>call.method==='sendMessage').payload.reply_markup.inline_keyboard[0][0].callback_data,'group:1.1');
- assert.equal(f.calls.find(call=>call.method==='sendMessage').payload.reply_markup.keyboard,undefined);
- f.setUpdates([incoming(101,'1.1')]);await f.bot.pollOnce({timeout:0});
- assert.equal(f.images.length,2);assert.deepEqual(f.images[0].selectedGroups,['1.1']);
- assert.deepEqual(f.calls.filter(call=>call.method==='sendMessage').at(-1).payload.reply_markup,{remove_keyboard:true});
- const saved=JSON.parse(await readFile(join(f.dir,'telegram.json'),'utf8'));
- assert.deepEqual(saved.subscriptions['42'].groups,['1.1']);assert.equal(saved.offset,102);
+ const path=join(f.dir,'telegram.json');
+ const saved=JSON.parse(await readFile(path,'utf8'));
+ assert.deepEqual(saved.subscriptions['42'].groups,['1.1']);
+ assert.equal(saved.subscriptions['42'].setup,'view');
+ assert.equal(saved.offset,103);
  assert.equal(JSON.stringify(saved).includes('test-token'),false);
  const restarted=await createTelegram(f.base);t.after(()=>restarted.stop());
- f.setUpdates([incoming(101,'2.1')]);await restarted.pollOnce({timeout:0});
- assert.equal(f.calls.filter(call=>call.method==='getUpdates').at(-1).payload.offset,102);
- assert.deepEqual(JSON.parse(await readFile(join(f.dir,'telegram.json'),'utf8')).subscriptions['42'].groups,['1.1']);
+ f.calls.length=0;
+ f.setUpdates([incoming(102,'2.1'),incoming(103,'/start')]);await restarted.pollOnce({timeout:0});
+ assert.equal(f.calls.find(call=>call.method==='getUpdates').payload.offset,103);
+ assert.equal(f.calls.find(call=>call.method==='sendMessage').payload.reply_markup.inline_keyboard[0][0].callback_data,'view:intervals');
+ assert.deepEqual(JSON.parse(await readFile(path,'utf8')).subscriptions['42'].groups,['1.1']);
 });
 
 test('remembered group stays selected without reopening keyboard on start or schedule',async t=>{
- const f=await setup(t,{chatIds:'42',initialGroups:'1.1'});
+ const f=await setup(t,{chart:true,chatIds:'42',initialGroups:'1.1'});
  f.setUpdates([incoming(1,'/start')]);await f.bot.pollOnce({timeout:0});
  const greeting=f.calls.find(call=>call.method==='sendMessage');
  assert.match(greeting.payload.text,/Ваша група: 1\.1/);
@@ -252,24 +264,45 @@ test('remembered group stays selected without reopening keyboard on start or sch
  assert.equal(chooser.payload.reply_markup.keyboard,undefined);
 });
 
-test('inline group selection acknowledges callback, removes chooser and persists selection before photos',async t=>{
+test('existing private and shared subscriptions default to intervals without changing preferences',async t=>{
+ const f=await setup(t,{chatIds:'42,-123',initialGroups:'1.1'});
+ const path=join(f.dir,'telegram.json');
+ const previous=JSON.parse(await readFile(path,'utf8'));
+ previous.subscriptions['42'].notificationModes={schedule:'silent'};
+ previous.subscriptions['-123'].shared=true;
+ await f.bot.stop();
+ await writeFile(path,JSON.stringify(previous));
+ const upgraded=await createTelegram(f.base);t.after(()=>upgraded.stop());
+ await upgraded.notify(snapshot(),{...snapshot(),current:{days:[day('2026-11-13',true)]}});
+ await upgraded.flush();
+ const notices=f.calls.filter(c=>c.method==='sendMessage'&&c.payload.text.includes('00:00–24:00 · Світла немає'));
+ assert.deepEqual(notices.map(c=>[c.payload.chat_id,c.payload.disable_notification??false]),[['42',true],['-123',false]]);
+ assert.equal(f.images.length,0);
+ const saved=JSON.parse(await readFile(path,'utf8'));
+ assert.deepEqual(saved.subscriptions,previous.subscriptions);
+});
+
+test('onboarding saves region, group, default text schedule and notification preference',async t=>{
  const f=await setup(t);
- f.setUpdates([incoming(1,'/start')]);await f.bot.pollOnce({timeout:0});
- f.calls.length=0;
- f.setUpdates([{update_id:2,callback_query:{id:'callback-one',data:'group:1.1',message:{message_id:77,chat:{id:42,type:'private'}}}}]);
+ const click=(id,data)=>({update_id:id,callback_query:{id:'setup-'+id,data,
+  message:{message_id:77,chat:{id:42,type:'private'}}}});
+ f.setUpdates([incoming(1,'/start'),click(2,'region:o'),click(3,'group:1.1'),click(4,'view:intervals'),click(5,'setup:silent')]);
  await f.bot.pollOnce({timeout:0});
- const outgoing=f.calls.filter(call=>call.method!=='getUpdates');
- assert.deepEqual(outgoing.map(call=>call.method),['answerCallbackQuery','editMessageText','sendPhoto','sendPhoto']);
- assert.equal(outgoing[0].payload.callback_query_id,'callback-one');
- assert.equal(outgoing[1].payload.message_id,77);
- assert.deepEqual(outgoing[1].payload.reply_markup,{inline_keyboard:[]});
- assert.match(outgoing[1].payload.text,/Збережено: група 1\.1/);
- assert.deepEqual(JSON.parse(await readFile(join(f.dir,'telegram.json'),'utf8')).subscriptions['42'].groups,['1.1']);
- assert.equal(outgoing.some(call=>call.payload.reply_markup?.keyboard),false);
+ const saved=JSON.parse(await readFile(join(f.dir,'telegram.json'),'utf8')).subscriptions['42'];
+ assert.deepEqual([saved.region,saved.groups,saved.view,saved.enabled,saved.notificationModes.schedule],['o',['1.1'],'intervals',true,'silent']);
+ assert.equal(saved.setup,undefined);
+ assert.equal(f.calls.filter(c=>c.method==='sendPhoto').length,0);
+ assert.equal(f.calls.filter(c=>c.method==='sendMessage'&&c.payload.text.includes('00:00–24:00 · Світло є')).length,2);
+ f.calls.length=0;
+ await f.bot.notify(snapshot(),{...snapshot(),current:{days:[day('2026-11-13',true)]}});
+ await f.bot.flush();
+ assert.equal(f.calls.find(c=>c.method==='sendMessage'&&c.payload.text.includes('Додано відключення')).payload.disable_notification,true);
+ f.setUpdates([click(6,'view:chart')]);await f.bot.pollOnce({timeout:0});
+ assert.equal(f.calls.filter(c=>c.method==='sendPhoto').length,2);
 });
 
 test('inline all-groups selection is saved and chooser has no input keyboard',async t=>{
- const f=await setup(t);
+ const f=await setup(t,{chart:true});
  f.setUpdates([{update_id:1,callback_query:{id:'callback-all',data:'group:all',message:{message_id:78,chat:{id:42,type:'private'}}}}]);
  await f.bot.pollOnce({timeout:0});
  assert.deepEqual(JSON.parse(await readFile(join(f.dir,'telegram.json'),'utf8')).subscriptions['42'].groups,[]);
@@ -278,7 +311,7 @@ test('inline all-groups selection is saved and chooser has no input keyboard',as
 });
 
 test('changed schedules send photos only to chats selecting affected groups',async t=>{
- const f=await setup(t);
+ const f=await setup(t,{chart:true});
  f.setUpdates([incoming(1,'/group 1.1',42),incoming(2,'/group 2.1',43)]);await f.bot.pollOnce({timeout:0});
  f.calls.length=0;f.images.length=0;
  const before=snapshot();const after=snapshot();after.current.days[0]=day('2026-11-13',true);
@@ -290,7 +323,7 @@ test('changed schedules send photos only to chats selecting affected groups',asy
 });
 
 test('first publication of tomorrow uses its own caption and date format',async t=>{
- const f=await setup(t);
+ const f=await setup(t,{chart:true});
  f.setUpdates([incoming(1,'/group 1.1')]);await f.bot.pollOnce({timeout:0});
  assert.match(f.calls.find(c=>c.method==='sendPhoto').payload.caption,/13-11-2026/);
  f.calls.length=0;
@@ -301,7 +334,7 @@ test('first publication of tomorrow uses its own caption and date format',async 
 });
 
 test('/stop clears queued schedules, disables future notifications, and /start restores selection',async t=>{
- const f=await setup(t);f.setUpdates([incoming(1,'/group 1.1')]);await f.bot.pollOnce({timeout:0});
+ const f=await setup(t,{chart:true});f.setUpdates([incoming(1,'/group 1.1')]);await f.bot.pollOnce({timeout:0});
  f.setFailure({method:'sendPhoto',code:429,retryAfter:60});
  await f.bot.notify(snapshot(),{current:{days:[day('2026-11-13',true)]}});await f.bot.flush();
  assert.equal(JSON.parse(await readFile(join(f.dir,'telegram.json'),'utf8')).queue.length,1);
@@ -317,7 +350,7 @@ test('/stop clears queued schedules, disables future notifications, and /start r
 });
 
 test('failed image delivery remains persisted and can retry after restart',async t=>{
- const f=await setup(t,{chatIds:'42',initialGroups:'1.1'});
+ const f=await setup(t,{chart:true,chatIds:'42',initialGroups:'1.1'});
  f.setFailure({method:'sendPhoto',code:429,retryAfter:60});
  await f.bot.notify(null,snapshot());await f.bot.flush();
  const path=join(f.dir,'telegram.json');const saved=JSON.parse(await readFile(path,'utf8'));
@@ -330,7 +363,7 @@ test('failed image delivery remains persisted and can retry after restart',async
 });
 
 test('blocked users are disabled without blocking delivery to other subscribers',async t=>{
- const f=await setup(t,{chatIds:'42,43',initialGroups:'1.1'});
+ const f=await setup(t,{chart:true,chatIds:'42,43',initialGroups:'1.1'});
  f.setFailure({method:'sendPhoto',code:403});
  await f.bot.notify(null,snapshot());await f.bot.flush();
  const state=JSON.parse(await readFile(join(f.dir,'telegram.json'),'utf8'));
@@ -373,7 +406,7 @@ test('emergency metadata-only changes, inactive updates and unknown status do no
 });
 
 test('district outage alerts go to enabled subscribers without a selected schedule and are not repeated',async t=>{
- const f=await setup(t);
+ const f=await setup(t,{chatIds:'42'});
  f.setUpdates([incoming(1,'/start')]);await f.bot.pollOnce({timeout:0});
  f.calls.length=0;
  const before={...snapshot(),emergency:{active:false}};

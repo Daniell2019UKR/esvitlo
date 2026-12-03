@@ -41,6 +41,25 @@ try {
  await page.goto(process.env.UI_URL||`http://127.0.0.1:${server.address().port}`);
  await page.waitForSelector('.track',{state:'attached'});
  assert.deepEqual(await page.locator('.day-heading h2').allTextContents(),['Сьогодні · 13 листопада','Завтра · 14 листопада']);
+ const switchView=page.getByRole('switch',{name:'Погодинна шкала'});
+ assert.equal(await switchView.isChecked(),false);
+ assert.equal(await page.locator('#today .interval-pill').first().isVisible(),true);
+ assert.equal(await page.locator('#today .track').first().isVisible(),false);
+ assert.equal(await page.locator('#tomorrow').isVisible(),false);
+ await mkdir('artifacts',{recursive:true});
+ for(const width of [1440,1024,768,390,320]){
+  await page.setViewportSize({width,height:844});
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await page.locator('#today .interval-pill').first().waitFor({state:'visible'});
+ }
+ await page.setViewportSize({width:1280,height:1000});
+ await page.screenshot({path:'artifacts/intervals-desktop.png'});
+ await page.locator('#jump-tomorrow').click();
+ assert.equal(await page.locator('#tomorrow').isVisible(),true);
+ await switchView.focus();
+ await switchView.press('Space');
+ assert.equal(await page.locator('#today .track').first().isVisible(),true);
+ assert.equal(await page.locator('#tomorrow .track').first().isVisible(),true);
  assert.equal(await page.locator('.track').count(),24);
  assert.equal(await page.locator('#notice').textContent(),'');
  assert.equal(await page.locator('#badge').textContent(),'Актуальний графік');
@@ -55,6 +74,7 @@ try {
  assert.deepEqual(await page.locator('.group').allTextContents(),['2.1 •','2.1 •']);
  await page.reload();await page.waitForSelector('.track',{state:'attached'});
  assert.equal(await page.locator('#group').inputValue(),'2.1');
+ assert.equal(await switchView.isChecked(),true);
  assert.equal(await page.locator('.track').count(),2);
  assert.equal(await page.locator('a[href="https://github.com/Daniell2019UKR/esvitlo"]').count(),1);
  assert.equal(await page.locator('#telegram a').getAttribute('href'),'https://t.me/dtekschedule_bot');
@@ -140,6 +160,7 @@ try {
  assert.equal(await touching.evaluate(el=>getComputedStyle(el).borderTopLeftRadius),'2px');
  assert.equal(await page.locator('.change-outline.change-restored').evaluate(el=>getComputedStyle(el).borderTopLeftRadius),'0px');
  await page.setViewportSize({width:800,height:900});
+ await page.locator('#today .track').first().waitFor({state:'visible'});
  await page.locator('#today .day-chart').screenshot({path:'artifacts/mobile-outline-corners.png'});
  assert.deepEqual(errors,[]);
  await page.route('**/api/v1/schedules?region=k&include=previous',route=>route.fulfill({status:503,json:apiFixture({...fixture,region:'k',source:'https://www.dtek-kem.com.ua/ua/shutdowns',current:null,previous:null,emergency:{active:false}})}));

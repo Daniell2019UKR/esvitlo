@@ -39,6 +39,18 @@ function selectMobileDay(){
 selectMobileDay();
 function stored(key){try{return localStorage.getItem(key)||'';}catch{return '';}}
 function remember(key,value){try{localStorage.setItem(key,value);}catch{}}
+const chartView=$('#chart-view');
+chartView.checked=stored('schedule-view')==='chart';
+const desktopView=matchMedia('(min-width:651px)');
+function applyScheduleView(){
+ document.documentElement.dataset.scheduleView=desktopView.matches&&chartView.checked?'chart':'intervals';
+}
+desktopView.addEventListener('change',applyScheduleView);
+applyScheduleView();
+chartView.addEventListener('change',()=>{
+ remember('schedule-view',chartView.checked?'chart':'intervals');
+ applyScheduleView();
+});
 const requested=new URLSearchParams(location.search).get('region');
 region=isRegion(requested)?requested:isRegion(stored('region'))?stored('region'):'';
 const regionSelect=$('#region-select');
@@ -164,6 +176,7 @@ function renderDay(date, today, now){
  }
  const scroll=document.createElement('div');scroll.className='scroll';
  const chart=document.createElement('div');chart.className='day-chart';
+ chart.classList.toggle('multiple-groups',!filter||filter==='favorites');
  scroll.append(chart);section.append(scroll);
  const previous=data.previous?.days.find(d=>d.date===date);
  const slot=today?currentSlot(now):0;
@@ -195,15 +208,15 @@ function renderDay(date, today, now){
   const total=document.createElement('span');total.className='total';
   const remaining=slots.filter((_,i)=>i+1>slot);
   const offMinutes=Math.round(outageHours(slots,slot)*60);
-  total.textContent=remaining.every(v=>v===null)?'немає даних':offMinutes?`${today?'ще ':''}${durationText(offMinutes)}${remaining.includes(null)?' + ?':''}`:remaining.includes(null)?'неповні дані':'без відкл.';
+  total.textContent=remaining.every(v=>v===null)?'немає даних':offMinutes?`${today?'ще ':''}${durationText(offMinutes)}${remaining.includes(null)?' + ?':''}`:remaining.includes(null)?'неповні дані':today?'далі без відкл.':'без відкл.';
   const intervals=mobileIntervals(slots,old,today?slot:null);
   row.append(total,intervals);
-  if(!filter&&intervals.childElementCount){
+  if((!filter||filter==='favorites')&&intervals.childElementCount){
    const key=`${data.region}-${date}-${g}`;
    intervals.id=`intervals-${key}`;
    row.classList.add('has-details');
    const toggle=document.createElement('button');toggle.type='button';toggle.className='group-details';
-   toggle.setAttribute('aria-controls',intervals.id);
+   toggle.id='toggle-'+key;toggle.setAttribute('aria-controls',intervals.id);
    const update=()=>{
     const open=!collapsedRows.has(key);
     row.classList.toggle('expanded',open);
@@ -239,11 +252,13 @@ function render(){
  const telegram=$('#telegram');
  telegram.replaceChildren();
  if(data.telegramEnabled&&/^[A-Za-z0-9_]{5,32}$/.test(data.telegramUsername||'')){
-  telegram.append('Отримуйте графіки картинками та сповіщення для своєї групи. ');
+  telegram.append('Отримуйте графік і сповіщення для своєї черги. ');
   const link=document.createElement('a');link.href=`https://t.me/${data.telegramUsername}`;link.target='_blank';link.rel='noopener';link.textContent='Відкрити бота ↗';telegram.append(link);
  }else telegram.textContent=data.telegramEnabled?'Telegram підключено. Відкрийте бота й виберіть свою групу для сповіщень.':'Для сповіщень власник сайту має підключити Telegram-бота в налаштуваннях сервера.';
  const focused=document.activeElement?.closest('.group-details')?.getAttribute('aria-controls');
+ const focusedGroup=document.activeElement?.matches('.group-details')?document.activeElement.id:null;
  $('#chart').replaceChildren(...dates.map((date,i)=>renderDay(date,i===0,now)));
+ if(focusedGroup)document.getElementById(focusedGroup)?.focus({preventScroll:true});
  if(focused)document.querySelector(`[aria-controls="${CSS.escape(focused)}"]`)?.focus({preventScroll:true});
 }
 const minuteIndex=time=>Number(time.slice(0,2))*2+Number(time.slice(3))/30;
