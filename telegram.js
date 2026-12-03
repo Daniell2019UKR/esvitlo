@@ -23,7 +23,8 @@ const notificationLabels={
  emergency:'Екстрені відключення',clearance:'Зняття попередження',reminder:'Нагадування до відключення',
  restoration:'Нагадування до відновлення'
 };
-const viewLabels={intervals:'Інтервали',chart:'Погодинна шкала'};
+const defaultView='cards';
+const viewLabels={cards:'Кольорові картки',intervals:'Текстові інтервали',chart:'Погодинна шкала'};
 const viewKeyboard={inline_keyboard:Object.entries(viewLabels).map(([view,label])=>[{text:label,callback_data:'view:'+view}])};
 const setupNotifications={inline_keyboard:[
  [{text:'Зі звуком',callback_data:'setup:sound'},{text:'Без звуку',callback_data:'setup:silent'}],
@@ -360,7 +361,7 @@ export async function createTelegram({token,dataDir,getSnapshot,lookupAddress,au
     message(chat,'Крок 4 з 4. Як надсилати сповіщення?',{replyMarkup:setupNotifications});
    }else if(subscription.groups!==null)enqueueSchedule(chat,subscription,getSnapshot(regionOf(subscription)));
   }else{
-   const current=viewLabels[subscription.view]??viewLabels.intervals;
+   const current=viewLabels[subscription.view]??viewLabels[defaultView];
    message(chat,(subscription.setup==='view'?'Крок 3 з 4. ':'')+'Оберіть вигляд графіка. Зараз: '+current+'.',{replyMarkup:viewKeyboard});
   }
  }
@@ -574,7 +575,7 @@ export async function createTelegram({token,dataDir,getSnapshot,lookupAddress,au
   });
   void flush().catch(()=>console.warn('Telegram queue could not be saved; will retry (credentials omitted).'));
  }
- async function send(event) {
+ async function send(event,images) {
   if(event.reminder){
    const sub=state.subscriptions[event.chat], r=event.reminder, instant=now();
    if(!sub?.enabled||!reminderPlaces(sub).some(p=>(p.id??null)===(r.id??null)&&p.region===r.region&&
@@ -586,11 +587,25 @@ export async function createTelegram({token,dataDir,getSnapshot,lookupAddress,au
   if(event.type==='callback')return api('answerCallbackQuery',{callback_query_id:event.callbackId,...(event.text?{text:event.text,show_alert:true}:{})});
   if(event.type==='edit')return api('editMessageText',{chat_id:event.chat,message_id:event.messageId,text:event.text,reply_markup:event.replyMarkup});
   if(event.type==='message')return api('sendMessage',{chat_id:event.chat,text:event.text.slice(0,4096),...(mode==='silent'?{disable_notification:true}:{}),...(event.replyMarkup?{reply_markup:event.replyMarkup}:{})});
-  if(state.subscriptions[event.chat]?.view!=='chart'){
-   return api('sendMessage',{chat_id:event.chat,text:intervalMessage(event,link),
-    link_preview_options:{is_disabled:true},...(mode==='silent'?{disable_notification:true}:{})});
+  const view=state.subscriptions[event.chat]?.view??defaultView;
+  const renderText=()=>api('sendMessage',{chat_id:event.chat,text:intervalMessage(event,link),
+   link_preview_options:{is_disabled:true},...(mode==='silent'?{disable_notification:true}:{})});
+  if(view==='intervals')return renderText();
+  const instant=now();
+  const options={day:event.day,previousDay:event.previousDay,selectedGroups:event.selectedGroups,
+   region:event.region,emergency:event.emergency,view};
+  const key=view==='cards'?digest([options,Math.floor(instant.getTime()/60000)]):null;
+  let image;
+  if(key&&images.has(key))image=images.get(key);
+  else {
+   try {image=await renderImage({...options,now:instant});}
+   catch(error){if(view!=='cards')throw error;image=null;}
+   if(key){
+    if(images.size>=12)images.delete(images.keys().next().value);
+    images.set(key,image);
+   }
   }
-  const image=await renderImage({day:event.day,previousDay:event.previousDay,selectedGroups:event.selectedGroups,region:event.region,emergency:event.emergency,now:now()});
+  if(!image)return renderText();
   const body=new FormData();body.append('chat_id',event.chat);body.append('caption',event.caption.slice(0,1024));
   if(mode==='silent')body.append('disable_notification','true');
   body.append('photo',new Blob([image],{type:'image/png'}),`dtek-${event.day.date}.png`);
@@ -599,12 +614,13 @@ export async function createTelegram({token,dataDir,getSnapshot,lookupAddress,au
  function flush() {
   if(flushing)return flushing;
   flushing=(async()=>{
+   const images=new Map();
    const pending=await locked(()=>state.queue.filter(event=>!event.retryAt||event.retryAt<=Date.now()).map(event=>clone(event)));
    for(const event of pending) {
     // A concurrent /stop or /group may have removed a queued image.
     if(!await locked(()=>state.queue.some(item=>item.id===event.id)))continue;
     try {
-     const result=await send(event);
+     const result=await send(event,images);
      traceDelivery(result===false?'skipped':'accepted',event);
      await locked(async()=>{state.queue=state.queue.filter(item=>item.id!==event.id);await persist();});
     } catch(error) {

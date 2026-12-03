@@ -4,7 +4,7 @@ import {mkdtemp,readFile,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createTelegram} from './telegram.js';
-import {buildScheduleHtml} from './schedule-image.js';
+import {buildIntervalCardsHtml,buildScheduleHtml} from './schedule-image.js';
 import {changedRanges} from './public/dates.js';
 
 test('adjacent changed slots share outlines by state on graph images',()=>{
@@ -242,7 +242,7 @@ test('onboarding resumes the saved step after restart and deduplicates updates',
  f.calls.length=0;
  f.setUpdates([incoming(102,'2.1'),incoming(103,'/start')]);await restarted.pollOnce({timeout:0});
  assert.equal(f.calls.find(call=>call.method==='getUpdates').payload.offset,103);
- assert.equal(f.calls.find(call=>call.method==='sendMessage').payload.reply_markup.inline_keyboard[0][0].callback_data,'view:intervals');
+ assert.equal(f.calls.find(call=>call.method==='sendMessage').payload.reply_markup.inline_keyboard[0][0].callback_data,'view:cards');
  assert.deepEqual(JSON.parse(await readFile(path,'utf8')).subscriptions['42'].groups,['1.1']);
 });
 
@@ -264,7 +264,7 @@ test('remembered group stays selected without reopening keyboard on start or sch
  assert.equal(chooser.payload.reply_markup.keyboard,undefined);
 });
 
-test('existing private and shared subscriptions default to intervals without changing preferences',async t=>{
+test('existing private and shared subscriptions default to color cards without changing preferences',async t=>{
  const f=await setup(t,{chatIds:'42,-123',initialGroups:'1.1'});
  const path=join(f.dir,'telegram.json');
  const previous=JSON.parse(await readFile(path,'utf8'));
@@ -275,14 +275,15 @@ test('existing private and shared subscriptions default to intervals without cha
  const upgraded=await createTelegram(f.base);t.after(()=>upgraded.stop());
  await upgraded.notify(snapshot(),{...snapshot(),current:{days:[day('2026-11-13',true)]}});
  await upgraded.flush();
- const notices=f.calls.filter(c=>c.method==='sendMessage'&&c.payload.text.includes('00:00–24:00 · Світла немає'));
- assert.deepEqual(notices.map(c=>[c.payload.chat_id,c.payload.disable_notification??false]),[['42',true],['-123',false]]);
- assert.equal(f.images.length,0);
+ const notices=f.calls.filter(c=>c.method==='sendPhoto');
+ assert.deepEqual(notices.map(c=>[c.payload.chat_id,c.payload.disable_notification??false]),[['42','true'],['-123',false]]);
+ assert.deepEqual(f.images.map(i=>i.view),['cards']);
+ assert.match(buildIntervalCardsHtml(f.images[0]),/00:00–24:00[\s\S]*Світла немає/);
  const saved=JSON.parse(await readFile(path,'utf8'));
  assert.deepEqual(saved.subscriptions,previous.subscriptions);
 });
 
-test('onboarding saves region, group, default text schedule and notification preference',async t=>{
+test('onboarding keeps explicitly selected text mode and can switch to the legacy chart',async t=>{
  const f=await setup(t);
  const click=(id,data)=>({update_id:id,callback_query:{id:'setup-'+id,data,
   message:{message_id:77,chat:{id:42,type:'private'}}}});
@@ -299,6 +300,7 @@ test('onboarding saves region, group, default text schedule and notification pre
  assert.equal(f.calls.find(c=>c.method==='sendMessage'&&c.payload.text.includes('Додано відключення')).payload.disable_notification,true);
  f.setUpdates([click(6,'view:chart')]);await f.bot.pollOnce({timeout:0});
  assert.equal(f.calls.filter(c=>c.method==='sendPhoto').length,2);
+ assert.deepEqual(f.images.map(i=>i.view),['chart','chart']);
 });
 
 test('inline all-groups selection is saved and chooser has no input keyboard',async t=>{
@@ -435,4 +437,21 @@ test('image HTML keeps unknown slots distinct, filters groups, and escapes sourc
  assert.match(html,/&lt;script&gt;/);assert.doesNotMatch(html,/<script>/);
  assert.doesNotMatch(html,/>2\.1</);assert.match(html,/>1\.1</);
  assert.throws(()=>buildScheduleHtml({day:current,selectedGroups:['9.9']}));
+});
+
+test('color cards highlight the current interval and label changes and unknown slots',()=>{
+ const d=day();
+ d.groups['1.1'][38]=false;
+ d.groups['1.1'][39]=null;
+ const html=buildIntervalCardsHtml({day:d,previousDay:day(),selectedGroups:['1.1'],now:fixedNow});
+ assert.match(html,/class="card off changed current"/);
+ assert.match(html,/Світла немає · зараз · Додано відключення/);
+ assert.match(html,/Немає даних · Дані зникли/);
+ assert.doesNotMatch(html,/Черга 2\.1/);
+});
+test('color card rendering failure preserves the schedule as text',async t=>{
+ const f=await setup(t,{chatIds:'42',initialGroups:'1.1',renderImage:async()=>{throw Error('Chromium unavailable');}});
+ f.setUpdates([incoming(1,'/schedule')]);await f.bot.pollOnce({timeout:0});
+ assert.equal(f.calls.filter(c=>c.method==='sendPhoto').length,0);
+ assert.equal(f.calls.filter(c=>c.method==='sendMessage'&&c.payload.text.includes('00:00–24:00 · Світло є')).length,2);
 });
