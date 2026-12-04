@@ -166,7 +166,7 @@ async function poll(region){
   sendPush(oldSnapshot,nextSnapshot,regionNames[region],pollId).catch(()=>console.warn('FCM publication failed.'))]);
 }
 
-const files=Object.assign(Object.create(null),{'/':'index.html','/style.css':'style.css','/app.js':'app.js','/dates.js':'dates.js','/regions.js':'regions.js'});
+const files=Object.assign(Object.create(null),{'/':'concept.html','/compact':'index.html','/concept':'concept.html','/concept-dark':'concept.html','/concept.css':'concept.css','/style.css':'style.css','/app.js':'app.js','/dates.js':'dates.js','/regions.js':'regions.js'});
 files['/manifest.webmanifest']='manifest.webmanifest';
 files['/privacy.html']='privacy.html';
 files['/sw.js']='sw.js';
@@ -290,7 +290,7 @@ const server=http.createServer({headersTimeout:10000,requestTimeout:15000,keepAl
   if(path==='/health'){res.writeHead(200);res.end(req.method==='HEAD'?'':'ok');return;}
   const asset=assets.get(path);
   if(!asset){res.writeHead(404);res.end();return;}
-  if(path==='/sw.js')res.setHeader('Cache-Control','no-cache');
+  if(path==='/sw.js'||asset.type===mimeTypes.html)res.setHeader('Cache-Control','no-cache');
   res.writeHead(200,{'Content-Type':asset.type,'Content-Length':asset.body.length});
   res.end(req.method==='HEAD'?'':asset.body);
  }catch{if(!res.headersSent)res.writeHead(500);res.end('Server error');}

@@ -1,32 +1,72 @@
-import {regionNames,isRegion,availableGroups} from './regions.js?v=regional';
+import {regionNames,isRegion,availableGroups,sortGroups} from './regions.js?v=regional';
 import {scheduleDates, currentSlot, outageHours, durationText, changedRanges} from './dates.js?v=duration';
 
 const $=s=>document.querySelector(s);
+const concept=document.documentElement.classList.contains('concept');
+const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)');
+function settle(element){
+ if(concept&&!reducedMotion.matches&&element){
+  element.animate([{opacity:.65,translate:'0 5px'},{opacity:1,translate:'0 0'}],{
+   duration:190,easing:'cubic-bezier(.2,.65,.3,1)'
+  });
+ }
+}
 let data, region='', filter='', connectionError=false, requestVersion=0;
 let retryUntil=0, refreshTimer, rateLimited=false;
 const collapsedRows=new Set();
 let favorites=[];
 const favoriteList=$('#favorites');
+const queuePicker=$('#queue-picker');
+const queueSummary=queuePicker?.querySelector('summary');
+function updateQueueSummary(){
+ if(!queuePicker)return;
+ const multiple=filter==='favorites';
+ const count=favorites.length;
+ $('#queue-value').textContent=multiple?(count?`Обрані черги · ${count}`:'Обрані черги'):filter||'Усі групи';
+ $('#queue-all').setAttribute('aria-pressed',String(!filter));
+ $('#queue-favorites').setAttribute('aria-pressed',String(multiple));
+}
+function saveGroupSelection(value){
+ groupSelect.value=value;
+ groupSelect.dispatchEvent(new Event('change',{bubbles:true}));
+}
 function showFavorites(groups){
- try{favorites=JSON.parse(stored('favorites:'+region)||'null')??(filter?[filter]:[]);}catch{favorites=[];}
+ try{favorites=JSON.parse(stored('favorites:'+region)||'null')??[];}catch{favorites=[];}
  if(!Array.isArray(favorites))favorites=[];
- favoriteList.replaceChildren(...groups.map(group=>{
+ favorites=favorites.filter(group=>groups.includes(group));
+ const multiple=!queuePicker||filter==='favorites';
+ const layout=JSON.stringify([multiple,groups]);
+ if(favoriteList.dataset.layout!==layout)favoriteList.replaceChildren(...groups.map(group=>{
   const label=document.createElement('label');
-  const check=document.createElement('input');check.type='checkbox';check.checked=favorites.includes(group);
+  const check=document.createElement('input');check.type=multiple?'checkbox':'radio';
+  check.name='schedule-queue';check.value=group;
   check.onchange=()=>{
-   favorites=check.checked?[...new Set([...favorites,group])]:favorites.filter(value=>value!==group);
-   remember('favorites:'+region,JSON.stringify(favorites));render();
+   if(multiple){
+    favorites=check.checked?[...new Set([...favorites,group])]:favorites.filter(value=>value!==group);
+    remember('favorites:'+region,JSON.stringify(favorites));updateQueueSummary();render();settle($('#chart'));
+   }else if(check.checked){
+    saveGroupSelection(group);queuePicker.open=false;queueSummary.focus();
+   }
   };
-  label.append(check,group);return label;
+  const text=document.createElement('span');text.textContent=group;
+  label.append(check,text);return label;
  }));
- favoriteList.hidden=filter!=='favorites';
+ favoriteList.dataset.layout=layout;
+ for(const check of favoriteList.querySelectorAll('input')){
+  check.checked=multiple?favorites.includes(check.value):filter===check.value;
+ }
+ favoriteList.hidden=!queuePicker&&filter!=='favorites';
+ updateQueueSummary();
 }
 let mobileDay='today';
 for(const link of document.querySelectorAll('.day-jump a')){
  link.addEventListener('click',event=>{
   event.preventDefault();
-  mobileDay=link.hash.slice(1);
+  const day=link.hash.slice(1);
+  if(mobileDay===day)return;
+  mobileDay=day;
   selectMobileDay();
+  settle(document.getElementById(day));
  });
 }
 function selectMobileDay(){
@@ -39,44 +79,77 @@ function selectMobileDay(){
 selectMobileDay();
 function stored(key){try{return localStorage.getItem(key)||'';}catch{return '';}}
 function remember(key,value){try{localStorage.setItem(key,value);}catch{}}
+const themeSwitch=$('#theme-switch');
+if(themeSwitch){
+ const setDarkTheme=dark=>{
+  document.documentElement.classList.toggle('concept-dark',dark);
+  themeSwitch.setAttribute('aria-checked',String(dark));
+  $('meta[name="theme-color"]').content=dark?'#101725':'#f2f4ed';
+ };
+ setDarkTheme(stored('esvitlo-theme')!=='light');
+ themeSwitch.addEventListener('click',()=>{
+  const dark=themeSwitch.getAttribute('aria-checked')!=='true';
+  setDarkTheme(dark);
+  remember('esvitlo-theme',dark?'dark':'light');
+ });
+}
 const chartView=$('#chart-view');
-chartView.checked=stored('schedule-view')==='chart';
-const desktopView=matchMedia('(min-width:651px)');
+const viewKey=concept?'concept-schedule-view':'schedule-view';
+chartView.checked=(stored(viewKey)||(concept?'chart':'intervals'))==='chart';
+const desktopView=matchMedia(concept?'(min-width:951px)':'(min-width:651px)');
 function applyScheduleView(){
  document.documentElement.dataset.scheduleView=desktopView.matches&&chartView.checked?'chart':'intervals';
 }
 desktopView.addEventListener('change',applyScheduleView);
 applyScheduleView();
 chartView.addEventListener('change',()=>{
- remember('schedule-view',chartView.checked?'chart':'intervals');
+ remember(viewKey,chartView.checked?'chart':'intervals');
  applyScheduleView();
+ settle($('#chart'));
 });
 const requested=new URLSearchParams(location.search).get('region');
 region=isRegion(requested)?requested:isRegion(stored('region'))?stored('region'):'';
 const regionSelect=$('#region-select');
+const groupSelect=$('#group');
 for(const [code,name] of Object.entries(regionNames))regionSelect.add(new Option(name,code));
 if(region)regionSelect.value=region;
 function restoreGroup(code, legacy=false,snapshot={region:code}){
- const select=$('#group');
  const groups=availableGroups(snapshot);
- if([...select.options].slice(2).map(option=>option.value).join(',')!==groups.join(',')){
-  select.replaceChildren(new Option('Усі групи',''),new Option('Обрані черги','favorites'),...groups.map(group=>new Option(group,group)));
+ if([...groupSelect.options].slice(2).map(option=>option.value).join(',')!==groups.join(',')){
+  groupSelect.replaceChildren(new Option('Усі групи',''),new Option('Обрані черги','favorites'),...groups.map(group=>new Option(group,group)));
  }
  filter=stored('group:'+code)||(legacy?stored('group'):'');
  if(legacy&&filter)remember('group:'+code,filter);
  if(filter!=='favorites'&&!groups.includes(filter))filter='';
  showFavorites(groups);
- select.value=filter;
+ groupSelect.value=filter;
 }
 restoreGroup(region);
-$('#group').onchange=e=>{filter=e.target.value;favoriteList.hidden=filter!=='favorites';if(region)remember('group:'+region,filter);render();};
+groupSelect.onchange=e=>{
+ filter=e.target.value;
+ if(region)remember('group:'+region,filter);
+ showFavorites([...groupSelect.options].slice(2).map(option=>option.value));
+ render();settle($('#chart'));
+};
+if(queuePicker){
+ $('#queue-native').hidden=true;
+ $('.queue-control').hidden=false;
+ $('#queue-all').onclick=()=>{saveGroupSelection('');queuePicker.open=false;queueSummary.focus();};
+ $('#queue-favorites').onclick=()=>saveGroupSelection('favorites');
+ queuePicker.addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&queuePicker.open){event.preventDefault();queuePicker.open=false;queueSummary.focus();}
+ });
+ document.addEventListener('pointerdown',event=>{
+  if(!queuePicker.contains(event.target))queuePicker.open=false;
+ });
+}
 regionSelect.onchange=()=>{
  region=regionSelect.value;remember('region',region);restoreGroup(region);
  data=null;$('#chart').replaceChildren();$('#emergency').hidden=true;$('#my-group').hidden=true;
  $('#region').textContent=regionNames[region];$('#source').removeAttribute('href');
  $('#public-api').href='/api/v1/schedules?region='+region;
- $('#notice').textContent='Завантажуємо графік…';$('#badge').textContent='Очікуємо дані';$('#badge').classList.remove('emergency-badge');
- $('#emergency-check').textContent='';$('#updated').textContent='';$('#api-status').textContent='';
+ $('#notice').textContent='Завантажуємо графік…';
+ $('#emergency-check').textContent='';$('#updated').textContent='';
  void load();
 };
 const time=v=>v?new Date(v).toLocaleString('uk-UA',{timeZone:'Europe/Kyiv',dateStyle:'short',timeStyle:'short'}):'—';
@@ -164,8 +237,9 @@ function renderDay(date, today, now){
  const current=data.current?.days.find(d=>d.date===date);
  const retained=data.current?.retainedDates?.includes(date);
  const status=document.createElement('span');status.className='day-status'+(retained?' cached':'');
- status.textContent=retained?'Збережений графік · відсутній в останній відповіді':current?'Графік опубліковано':'Очікуємо публікацію';
- heading.append(status);section.append(heading);
+ status.textContent=retained?'Збережений графік':current?'':'Очікуємо публікацію';
+ if(status.textContent)heading.append(status);
+ section.append(heading);
  if(filter==='favorites'&&!favorites.some(group=>Object.hasOwn(current?.groups??{},group))&&current){
   const empty=document.createElement('p');empty.className='empty';empty.textContent='Оберіть черги над графіком.';section.append(empty);return section;
  }
@@ -183,8 +257,9 @@ function renderDay(date, today, now){
  const axis=document.createElement('div');axis.className='row axis-row';
  axis.innerHTML='<span class="axis-label">Група</span><div class="hours">'+Array.from({length:25},(_,i)=>`<span>${String(i).padStart(2,'0')}</span>`).join('')+`</div><span class="axis-label total">${today?'Залишилось без світла':'Всього без світла'}</span>`;
  chart.append(axis);
- for(const [g,slots] of Object.entries(current.groups)){
+ for(const g of sortGroups(Object.keys(current.groups))){
   if(filter==='favorites'?!favorites.includes(g):filter&&g!==filter)continue;
+  const slots=current.groups[g];
   const old=previous?.groups[g];const changed=old&&slots.some((v,i)=>v!==old[i]);
   const row=document.createElement('div');row.className='row';
   const title=document.createElement('span');title.className='group'+(changed?' changed-text':'');title.textContent=g+(changed?' •':'');row.append(title);
@@ -211,7 +286,7 @@ function renderDay(date, today, now){
   total.textContent=remaining.every(v=>v===null)?'немає даних':offMinutes?`${today?'ще ':''}${durationText(offMinutes)}${remaining.includes(null)?' + ?':''}`:remaining.includes(null)?'неповні дані':today?'далі без відкл.':'без відкл.';
   const intervals=mobileIntervals(slots,old,today?slot:null);
   row.append(total,intervals);
-  if((!filter||filter==='favorites')&&intervals.childElementCount){
+  if(!concept&&(!filter||filter==='favorites')&&intervals.childElementCount){
    const key=`${data.region}-${date}-${g}`;
    intervals.id=`intervals-${key}`;
    row.classList.add('has-details');
@@ -224,7 +299,12 @@ function renderDay(date, today, now){
     toggle.setAttribute('aria-label',`Інтервали черги ${g}`);
     toggle.textContent=open?'Сховати ▴':'Інтервали ▾';
    };
-   toggle.addEventListener('click',()=>{if(!collapsedRows.delete(key))collapsedRows.add(key);update();});
+   toggle.addEventListener('click',()=>{
+    const opening=collapsedRows.delete(key);
+    if(!opening)collapsedRows.add(key);
+    update();
+    if(opening)settle(intervals);
+   });
    update();row.append(toggle);
   }
   chart.append(row);
@@ -244,17 +324,14 @@ function render(){
   relevant&&saved?'Показуємо збережений графік.':connectionError?'Не вдалося завантажити графік. Повторюємо спробу автоматично.':data.error||'';
  renderMyGroup(dates,now,saved);
  setText('#jump-tomorrow',data.current?.days.some(day=>day.date===dates[1])?'Завтра':'Завтра · очікуємо');
- $('#badge').textContent=data.emergency?.active?outageTitle(data.emergency):!relevant?'Дані не оновлено':
-  saved||data.current?.retainedDates?.some(date=>dates.includes(date))?'Є збережені дані':'Актуальний графік';
- $('#badge').classList.toggle('emergency-badge',data.emergency?.active===true);
- $('#updated').textContent=`Перевірено: ${time(data.checkedAt)} · Отримано: ${time(data.lastSuccess)}`;
- $('#api-status').textContent=data.api?.nextRefreshAt?`Наступна перевірка джерела: ${time(data.api.nextRefreshAt)}. Запити до API читають збережений графік.`:'';
+ $('#updated').textContent=data.lastSuccess?`Дані отримано: ${time(data.lastSuccess)}`:'';
  const telegram=$('#telegram');
+ telegram.hidden=!data.telegramEnabled;
  telegram.replaceChildren();
  if(data.telegramEnabled&&/^[A-Za-z0-9_]{5,32}$/.test(data.telegramUsername||'')){
   telegram.append('Отримуйте графік і сповіщення для своєї черги. ');
   const link=document.createElement('a');link.href=`https://t.me/${data.telegramUsername}`;link.target='_blank';link.rel='noopener';link.textContent='Відкрити бота ↗';telegram.append(link);
- }else telegram.textContent=data.telegramEnabled?'Telegram підключено. Відкрийте бота й виберіть свою групу для сповіщень.':'Для сповіщень власник сайту має підключити Telegram-бота в налаштуваннях сервера.';
+ }else if(data.telegramEnabled)telegram.textContent='Відкрийте Telegram-бота й виберіть свою групу для сповіщень.';
  const focused=document.activeElement?.closest('.group-details')?.getAttribute('aria-controls');
  const focusedGroup=document.activeElement?.matches('.group-details')?document.activeElement.id:null;
  $('#chart').replaceChildren(...dates.map((date,i)=>renderDay(date,i===0,now)));
@@ -325,7 +402,9 @@ async function load(){
    remember('offline-schedule:'+region,JSON.stringify(next));
    remember('offline-default-region',region);
   }
+  const firstForRegion=!data;
   data=next;connectionError=false;render();
+  if(firstForRegion)settle($('#chart'));
  }catch{
   if(version!==requestVersion)return;
   connectionError=true;

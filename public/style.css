@@ -105,3 +105,30 @@
 @media(min-width:901px){
  :root[data-schedule-view="intervals"] .day-chart.multiple-groups{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
+
+.layout-link{font-size:13px;font-weight:650;text-decoration:none;display:inline-flex;align-items:center;min-height:44px;white-space:nowrap}
+.layout-link:hover{text-decoration:underline}
+:root:not(.concept) main{padding-block:24px 32px}
+:root:not(.concept) header{padding-bottom:12px;gap:12px}
+:root:not(.concept) .heading{margin-top:18px}
+:root:not(.concept) .heading h1{margin:0;font-size:clamp(26px,3.88vw,40px);line-height:1.1;overflow-wrap:anywhere}
+:root:not(.concept) .toolbar{margin:0;justify-content:flex-start;gap:12px 18px}
+:root:not(.concept) .view-controls{margin:0}
+:root:not(.concept) #notice:empty{display:none}
+:root:not(.concept) .day-heading{margin-bottom:12px}
+:root:not(.concept) aside{margin-top:22px}
+:root:not(.concept) .card{padding:16px clamp(12px,2vw,24px)}
+:root[data-schedule-view="intervals"] .day-chart.multiple-groups .row.has-details{grid-template-rows:auto 1fr;align-items:start}
+:root[data-schedule-view="intervals"] .row.has-details :is(.group,.total){align-self:center}
+@media(min-width:900px){
+ :root:not(.concept) main{display:grid;grid-template-columns:minmax(0,1fr) auto;row-gap:12px}
+ :root:not(.concept) main>*{grid-column:1/-1;min-width:0}
+ :root:not(.concept) .toolbar{grid-column:1;grid-row:3}
+ :root:not(.concept) .view-controls{grid-column:2;grid-row:3}
+ :root:not(.concept) .day-jump{margin:0}
+ :root:not(.concept) #updated,:root:not(.concept) footer{margin:0}
+}
+@media(max-width:899px){
+ :root:not(.concept) .toolbar{margin-top:14px}
+ :root:not(.concept) .view-controls{margin-top:10px}
+}

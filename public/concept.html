@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="uk" class="concept concept-dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#101725">
+  <title>єСвітло · Графік відключень</title>
+  <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css?v=compact-layout">
+  <link rel="stylesheet" href="/concept.css?v=9">
+  <script type="module" src="/app.js?v=queue-control"></script>
+</head>
+<body>
+  <a class="concept-skip" href="#chart">До графіка</a>
+  <main>
+    <header>
+      <a class="brand" href="/"><img src="/brand/logo.svg" width="36" height="36" alt=""><span>єСвітло</span></a>
+      <button id="theme-switch" class="theme-switch" type="button" role="switch" aria-label="Темна тема" aria-checked="true">
+        <svg class="theme-sun" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+          <circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/>
+        </svg>
+        <svg class="theme-moon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M20.9 13.35A9 9 0 0 1 10.65 3.1 9 9 0 1 0 20.9 13.35Z"/>
+        </svg>
+      </button>
+    </header>
+    <section class="heading">
+      <div><p>Графік відключень</p><h1 id="region">Одеса та область</h1></div>
+    </section>
+    <aside class="concept-controls" aria-label="Налаштування графіка">
+      <div class="toolbar">
+        <label>Регіон <select id="region-select"></select></label>
+        <label id="queue-native">Моя черга <select id="group"><option value="">Усі групи</option></select></label>
+        <div class="queue-control" hidden>
+          <span id="queue-label">Моя черга</span>
+          <details id="queue-picker">
+            <summary aria-labelledby="queue-label queue-value">
+              <span id="queue-value">Усі групи</span>
+              <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m5 8 5 5 5-5"/></svg>
+            </summary>
+            <div class="queue-panel">
+              <div class="queue-modes">
+                <button id="queue-all" type="button" aria-pressed="true">Усі групи</button>
+                <button id="queue-favorites" type="button" aria-pressed="false">Обрані</button>
+              </div>
+              <fieldset id="favorites" aria-label="Номери черг"></fieldset>
+            </div>
+          </details>
+        </div>
+      </div>
+      <div class="view-controls">
+        <label class="schedule-view"><input id="chart-view" type="checkbox" role="switch"><span>Погодинна шкала</span></label>
+      </div>
+    </aside>
+    <div class="concept-content">
+      <p id="notice" role="status"></p>
+      <section id="emergency" class="emergency-banner" role="alert" hidden>
+        <strong id="emergency-title">Повідомлення оператора</strong>
+        <p id="emergency-message"></p><p id="emergency-areas"></p>
+        <p class="emergency-explanation">На зазначених територіях фактичні відключення можуть відрізнятися від планового графіка.</p>
+        <div class="emergency-meta"><span id="emergency-status"></span><a id="emergency-source" target="_blank" rel="noopener">Повідомлення оператора ↗</a></div>
+      </section>
+      <p id="emergency-check" class="service-status" role="status"></p>
+      <section id="my-group" class="my-group" aria-labelledby="my-group-title" hidden>
+        <h2 id="my-group-title"></h2><p id="my-group-state"></p><p id="my-group-next"></p><p id="my-group-note"></p>
+      </section>
+      <nav class="day-jump" aria-label="Дні графіка"><a href="#today">Сьогодні</a><a id="jump-tomorrow" href="#tomorrow">Завтра</a></nav>
+      <section class="card" aria-label="Графік за групами">
+        <div id="chart" tabindex="-1"></div>
+        <div class="legend">
+          <span><i class="off"></i>Світла немає</span><span><i class="on"></i>Світло є</span><span><i class="unknown"></i>Немає даних</span>
+          <span><i class="changed change-added"></i>Додано відключення</span><span><i class="changed change-restored"></i>Скасовано відключення</span><span><i class="changed change-unknown"></i>Дані зникли</span>
+        </div>
+      </section>
+      <div id="updated"></div>
+      <p class="disclaimer">Планові відключення. Час — київський.</p>
+    </div>
+    <footer>
+      <p id="telegram" hidden></p>
+      <nav class="footer-links" aria-label="Корисні посилання">
+        <a id="source" target="_blank" rel="noopener">Сайт оператора ↗</a>
+        <a id="public-api" href="/api/v1/schedules" target="_blank" rel="noopener">API ↗</a>
+        <a href="https://github.com/Daniell2019UKR/esvitlo-android/releases/latest" target="_blank" rel="noopener">Android ↗</a>
+        <a href="https://github.com/Daniell2019UKR/esvitlo" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </footer>
+  </main>
+</body>
+</html>
