@@ -4,7 +4,7 @@ import {extractEmergency} from './emergency.js';
 import {DtekAccessError} from './transport.js';
 import {standardGroups,isGroup,sortGroups} from './public/regions.js';
 export const groups=standardGroups;
-export function normalize(raw,{onlyPublished=false,includeGroup=()=>true}={}) {
+export function normalize(raw,{onlyPublished=false,includeGroup=()=>true,possibleIsUnscheduled=false}={}) {
   const days = Object.entries(raw?.data ?? {}).filter(([timestamp, data]) =>
     /^\d+$/.test(timestamp) && Number.isFinite(new Date(Number(timestamp)*1000).getTime()) && data && typeof data === 'object'
   ).sort(([a],[b])=>Number(a)-Number(b)).map(([timestamp, data])=>({
@@ -14,7 +14,8 @@ export function normalize(raw,{onlyPublished=false,includeGroup=()=>true}={}) {
       ...Object.keys(data).filter(key=>key.startsWith('GPV')&&isGroup(key.slice(3))).map(key=>key.slice(3))
     ]).filter(includeGroup).map(group=>[group,Array.from({length:24},(_,hour)=>{
       const state=data[`GPV${group}`]?.[hour+1];
-      switch(state){case PowerState.ON:return [true,true];case PowerState.OFF:return [false,false];case PowerState.HALF_ON:return [true,false];case PowerState.HALF_OFF:return [false,true];case 'mfirst':return [null,true];case 'msecond':return [true,null];default:return [null,null];}
+      const possible=possibleIsUnscheduled?true:null;
+      switch(state){case PowerState.ON:return [true,true];case PowerState.OFF:return [false,false];case PowerState.HALF_ON:return [true,false];case PowerState.HALF_OFF:return [false,true];case 'maybe':return [possible,possible];case 'mfirst':return [possible,true];case 'msecond':return [true,possible];default:return [null,null];}
     }).flat()]))
   })).filter(d=>Object.values(d.groups).some(s=>s.some(v=>v!==null)));
   if(!days.length) throw Error('Джерело не опублікувало розпізнаваний графік');

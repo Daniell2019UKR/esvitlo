@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {normalize, mergeSchedules, mergeDtekSchedules, scrape} from './schedule.js';
 import {scheduleDates, currentSlot, outageHours} from './public/dates.js';
 import {scrapeRegional} from './regional-sources.js';
+import {compactDays} from './api.js';
+import {standardGroups} from './public/regions.js';
 test('DTEK half-hour states and unknown hours',()=>{
  const [day]=normalize({data:{1794520800:{'GPV1.1':{'1':'yes','2':'no','3':'first','4':'second'}}}});
  assert.deepEqual(day.groups['1.1'].slice(0,10),[true,true,false,false,false,true,true,false,null,null]);
@@ -37,6 +39,30 @@ test('extracts fact JSON without consuming following scripts',()=>{
 const evening = new Date('2026-11-13T20:15:00Z'); // 22:15 Kyiv
 const rawDay = state => ({'GPV1.1':Object.fromEntries(Array.from({length:24},(_,i)=>[i+1,state]))});
 const timestamp = date => Date.parse(`${date}T00:00:00+02:00`)/1000;
+test('Mykolaiv removes cancelled outages from the plan and keeps missing slots unknown',async()=>{
+ const date='2026-11-13';
+ const hours=rawDay('yes')['GPV1.1'];
+ Object.assign(hours,{1:'maybe',2:'mfirst',3:'msecond',4:'first',5:'second',6:'no'});
+ delete hours[7];
+ const payload={regionId:'mykolaiv',meta:{schemaVersion:'1.0.0'},fact:{data:{[timestamp(date)]:{'GPV1.1':hours}}}};
+ const fetchImpl=async url=>Response.json(url.endsWith('index.json')?{regions:[{id:'mykolaiv',hasSchedule:true}]}:payload);
+ const {days}=await scrapeRegional('mykolaiv',{fetchImpl,now:evening});
+ assert.deepEqual(days[0].groups['1.1'].slice(0,6),Array(6).fill(true));
+ assert.deepEqual(compactDays(days),[{date,schedules:[{groups:['1.1'],
+  off:[['03:00','03:30'],['04:30','06:00']],unknown:[['06:00','07:00']]}]}]);
+});
+
+test('Poltava publishes an explicitly quiet day even when the mirror index reports no schedule',async()=>{
+ const date='2026-11-13';
+ const payload={regionId:'poltava',meta:{schemaVersion:'1.0.0'},fact:{
+  quiet:[timestamp(date),String(timestamp('2026-11-12'))],data:{}}};
+ const index={regions:[{id:'poltava',hasSchedule:false}]};
+ const fetchImpl=async url=>Response.json(url.endsWith('index.json')?index:payload);
+ const {days}=await scrapeRegional('poltava',{fetchImpl,now:evening});
+ assert.deepEqual(compactDays(days),[{date,schedules:[{groups:standardGroups,off:[]}]}]);
+ payload.fact.quiet=[];
+ assert.deepEqual((await scrapeRegional('poltava',{fetchImpl,now:evening})).days,[]);
+});
 const twoDays = () => normalize({data:{
  [timestamp('2026-11-14')]:rawDay('no'),
  [timestamp('2026-11-13')]:rawDay('yes')

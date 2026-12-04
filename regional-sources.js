@@ -71,9 +71,19 @@ async function vinnytsiaSchedules(read,now){
 
 function normalizeFeed(payload, region, now){
  const dates=scheduleDates(now);
+ const fact=payload.fact;
+ const data={...fact?.data};
+ if(region==='poltava'&&Array.isArray(fact?.quiet)){
+  for(const day of fact.quiet){
+   if(!['number','string'].includes(typeof day)||!/^\d{9,11}$/.test(String(day))||Object.hasOwn(data,day))continue;
+   const hours=Object.fromEntries(Array.from({length:24},(_,i)=>[i+1,'yes']));
+   data[day]=Object.fromEntries(standardGroups.map(group=>[`GPV${group}`,hours]));
+  }
+ }
  // The mirror's Dnipro file contains additional CEK queues, served separately here.
- const options={onlyPublished:true,includeGroup:group=>region!=='dn'||!group.startsWith('100')};
- const days=normalize(payload.fact,options).filter(day=>dates.includes(day.date));
+ const options={onlyPublished:true,includeGroup:group=>region!=='dn'||!group.startsWith('100'),
+  possibleIsUnscheduled:region==='mykolaiv'};
+ const days=normalize({data},options).filter(day=>dates.includes(day.date));
  if(!days.length)throw Error('No published schedule for today or tomorrow');
  return days;
 }
@@ -93,7 +103,8 @@ export async function scrapeRegional(region,{fetchImpl=fetch,now=new Date()}={})
   }
   const index=await mirrorIndex.pending;
   const entry=Array.isArray(index?.regions)?index.regions.find(region=>region?.id===id):null;
-  if(entry?.stale===true||entry?.hasSchedule===false&&entry?.emergencySignal!==true)throw Error('Regional mirror has no fresh schedule');
+  // The index does not count Poltava's explicitly quiet days as schedules.
+  if(entry?.stale===true||region!=='poltava'&&entry?.hasSchedule===false&&entry?.emergencySignal!==true)throw Error('Regional mirror has no fresh schedule');
   payload=await read(`${mirror}/${id}.json`);
   if(payload?.regionId!==id||payload.meta?.schemaVersion!=='1.0.0')throw Error('Unexpected regional feed');
   const fact=payload.fact;
