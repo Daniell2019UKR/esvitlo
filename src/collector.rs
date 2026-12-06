@@ -4,6 +4,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
 use chrono_tz::Europe::Kyiv;
 use serde_json::{Map, Value, json};
 use crate::{SnapshotCache, emergency, notifications};
+mod proxy_pool;
 
 const MIRROR: &str = "https://koly-svitlo.web.app/v1";
 const SOURCE: &str = "https://github.com/retro20201/svitlo-mirror";
@@ -53,7 +54,7 @@ pub struct Collector {
     notification_preview: bool,
     firebase: Option<Arc<notifications::Firebase>>,
     official_pause: tokio::sync::Mutex<HashMap<&'static str, DateTime<Utc>>>,
-    official_next: tokio::sync::Mutex<HashMap<&'static str, usize>>,
+    primary_pool: Option<proxy_pool::Pool>,
     official_proxies: Vec<OfficialProxy>,
     health_client: reqwest::Client,
     pulse_cache: tokio::sync::Mutex<Option<(DateTime<Utc>, Incoming)>>,
@@ -68,7 +69,7 @@ impl Collector {
         let mut official_proxies = Vec::new();
         for (name, proxy_env, health_env) in [
             ("openvpn", "DTEK_OPENVPN_PROXY_URL", "DTEK_OPENVPN_HEALTH_URL"),
-            ("vpn", "DTEK_PROXY_URL", "DTEK_PROXY_HEALTH_URL"),
+            ("pptp", "DTEK_PROXY_URL", "DTEK_PROXY_HEALTH_URL"),
         ] {
             if !official { break; }
             let Some(url) = env::var(proxy_env).ok().filter(|url| !url.is_empty()) else { continue };
@@ -87,7 +88,7 @@ impl Collector {
         Ok(Self {
             client, data, official, notification_preview, firebase, snapshots, official_proxies, health_client,
             official_pause: tokio::sync::Mutex::new(HashMap::new()),
-            official_next: Default::default(),
+            primary_pool: if official { proxy_pool::Pool::from_env()? } else { None },
             pulse_cache: tokio::sync::Mutex::new(None),
         })
     }
@@ -147,44 +148,50 @@ impl Collector {
         if self.official_pause.lock().await.get(url).is_some_and(|until| *until > now) {
             return Err("operator cooldown active".into());
         }
-        let count = self.official_proxies.len() + 1;
-        let first = {
-            let mut starts = self.official_next.lock().await;
-            let next = starts.entry(url).or_default();
-            let first = *next;
-            *next = next_route(first, 1, count);
-            first
-        };
-        for offset in 0..count {
-            let index = next_route(first, offset, count);
-            let proxy = index.checked_sub(1).map(|i| &self.official_proxies[i]);
+        if let Some(pool) = &self.primary_pool {
+            for (address, client) in pool.routes().await {
+                if let Some(body) = self.try_official(url, "proxy-pool", &client).await? {
+                    return Ok(body);
+                }
+                pool.cooldown(address).await;
+            }
+        }
+        for proxy in self.official_proxies.iter().map(Some).chain(std::iter::once(None)) {
             if let Some(proxy) = proxy && !proxy.ready(&self.health_client).await {
                 continue;
             }
             let client = proxy.map_or(&self.client, |proxy| &proxy.client);
             let route = proxy.map_or("direct", |proxy| proxy.name);
-            let response = match client.get(url).send().await {
-                Ok(response) => response,
-                Err(error) => {
-                    if let Some(proxy) = proxy { proxy.cooldown().await; }
-                    eprintln!("official source {url}: {route} transport failed (timeout={})", error.is_timeout());
-                    continue;
-                }
-            };
-            let status = response.status();
-            let retry = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|header| header.to_str().ok());
-            if pauses_routes(status.as_u16(), retry.is_some()) {
-                self.official_pause.lock().await.insert(url, retry_until(Utc::now(), retry));
-            } else if status.is_server_error() {
-                eprintln!("official source {url}: {route} HTTP {status}");
-                continue;
-            }
-            if !self.official_proxies.is_empty() {
-                println!("official source {url}: route={route} HTTP {}", status.as_u16());
-            }
-            return Self::response_bytes(response, 4 * MAX_BYTES).await;
+            if let Some(body) = self.try_official(url, route, client).await? { return Ok(body); }
+            if let Some(proxy) = proxy { proxy.cooldown().await; }
         }
         Err("official routes unavailable".into())
+    }
+
+    async fn try_official(&self, url: &'static str, route: &str, client: &reqwest::Client) -> Result<Option<Vec<u8>>, Error> {
+        let response = match client.get(url).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                eprintln!("official source {url}: {route} transport failed (timeout={})", error.is_timeout());
+                return Ok(None);
+            }
+        };
+        let status = response.status();
+        let retry = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|header| header.to_str().ok());
+        println!("official source {url}: route={route} HTTP {}", status.as_u16());
+        if pauses_routes(status.as_u16(), retry.is_some()) {
+            self.official_pause.lock().await.insert(url, retry_until(Utc::now(), retry));
+            return Err(format!("operator paused after HTTP {status}").into());
+        }
+        if status.is_server_error() || status.is_redirection() { return Ok(None); }
+        match Self::response_bytes(response, 4 * MAX_BYTES).await {
+            Ok(body) => Ok(Some(body)),
+            Err(_) if status.is_success() => {
+                eprintln!("official source {url}: {route} response body unavailable");
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn response_bytes(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, Error> {
@@ -347,8 +354,6 @@ fn collector_client() -> reqwest::ClientBuilder {
         .user_agent(concat!("esvitlo-rust/",env!("CARGO_PKG_VERSION")))
 }
 
-fn next_route(first: usize, offset: usize, count: usize) -> usize { (first + offset) % count }
-
 fn pauses_routes(status: u16, retry_after: bool) -> bool {
     matches!(status, 403 | 429) || (500..600).contains(&status) && retry_after
 }
@@ -464,8 +469,6 @@ mod source_tests {
 
     #[test]
     fn rotates_routes_and_preserves_operator_cooldowns() {
-        assert_eq!((0..3).map(|offset| next_route(2, offset, 3)).collect::<Vec<_>>(), [2,0,1]);
-        assert_eq!(next_route(0, 1, 1), 0);
         assert!(pauses_routes(403, false) && pauses_routes(429, false));
         assert!(pauses_routes(503, true));
         assert!(!pauses_routes(502, false));

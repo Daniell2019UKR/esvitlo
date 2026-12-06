@@ -77,6 +77,9 @@ impl Bot {
                     .text("chat_id", payload["chat_id"].to_string())
                     .text("disable_notification", payload["disable_notification"].to_string())
                     .part("photo", file);
+                let form = if let Some(caption) = event["caption"].as_str() {
+                    form.text("caption", caption.to_owned())
+                } else { form };
                 let response = self.client.post(format!("{}/sendPhoto", self.endpoint)).multipart(form)
                     .send().await.map_err(|error| error.without_url())?;
                 if response.status().is_success() { return Ok(()); }
@@ -84,6 +87,10 @@ impl Bot {
                 if response.status() != reqwest::StatusCode::BAD_REQUEST {
                     return Err(format!("Telegram HTTP {}", response.status()).into());
                 }
+            }
+            if let Some(caption) = event["caption"].as_str() {
+                let details = payload["text"].as_str().unwrap_or_default();
+                payload["text"] = json!(format!("{caption}\n\n{details}").chars().take(4000).collect::<String>());
             }
             self.api("sendMessage", payload).await?;
         } else {
@@ -230,22 +237,25 @@ impl Bot {
             }
             let latest = &new_snapshots[region];
             if let Some(previous) = snapshots.get(region) {
-                let mut sent_dates = BTreeSet::new();
+                let mut schedule_changes = std::collections::BTreeMap::<(String, &str), Vec<String>>::new();
                 for event in notifications::push_events(previous, latest, region, &dates) {
                     let mode = notification_mode(sub, event.kind);
                     if mode == "off" { continue; }
                     let group = event.topic.strip_prefix(&format!("schedule-{region}-"));
                     if group.is_none_or(|group| sub["groups"].as_array().is_some_and(|groups| groups.is_empty() || groups.iter().any(|g| g == group))) {
                         if let Some(date) = &event.date {
-                            if sent_dates.insert(date.clone()) {
-                                let old = previous["current"]["days"].as_array().into_iter().flatten().find(|day| day["date"] == *date);
-                                if let Some(day) = latest["current"]["days"].as_array().into_iter().flatten().find(|day| day["date"] == *date) {
-                                    queue_photo(&mut next, chat, app, sub, latest, day, old, mode == "silent");
-                                }
+                            if let Some(group) = group {
+                                schedule_changes.entry((date.clone(), event.kind)).or_default().push(group.to_owned());
                             }
                         } else {
                             enqueue(&mut next, chat, event.body, Value::Null, mode == "silent");
                         }
+                    }
+                }
+                for ((date, kind), changed) in schedule_changes {
+                    let old = previous["current"]["days"].as_array().into_iter().flatten().find(|day| day["date"] == date);
+                    if let Some(day) = latest["current"]["days"].as_array().into_iter().flatten().find(|day| day["date"] == date) {
+                        queue_photo(&mut next, chat, app, sub, latest, day, old, notification_mode(sub, kind) == "silent", Some((kind, &changed)));
                     }
                 }
             }
@@ -300,7 +310,7 @@ impl Bot {
         let mut queued = false;
         for day in days {
             let previous = snapshot["previous"]["days"].as_array().into_iter().flatten().find(|candidate| candidate["date"] == day["date"]);
-            queued |= queue_photo(state, chat, app, sub, &snapshot, day, previous, false);
+            queued |= queue_photo(state, chat, app, sub, &snapshot, day, previous, false, None);
         }
         if !queued { enqueue(state, chat, schedule(&snapshot, sub), Value::Null, false); }
     }
@@ -341,7 +351,7 @@ fn enqueue(state: &mut Value, chat: i64, text: String, keys: Value, silent: bool
     state["queue"].as_array_mut().unwrap().push(json!({"method":"sendMessage","payload":payload}));
 }
 
-fn queue_photo(state: &mut Value, chat: i64, app: &App, sub: &Value, snapshot: &Value, day: &Value, previous: Option<&Value>, silent: bool) -> bool {
+fn queue_photo(state: &mut Value, chat: i64, app: &App, sub: &Value, snapshot: &Value, day: &Value, previous: Option<&Value>, silent: bool, update: Option<(&str, &[String])>) -> bool {
     let Some(selected) = sub["groups"].as_array() else { return false };
     if !selected.is_empty() && !selected.iter().any(|group| group.as_str().is_some_and(|group| !day["groups"][group].is_null())) {
         return false;
@@ -356,18 +366,31 @@ fn queue_photo(state: &mut Value, chat: i64, app: &App, sub: &Value, snapshot: &
     let name = app.catalog["regions"].as_array().into_iter().flatten().find(|entry| entry["code"] == region)
         .and_then(|entry| entry["name"].as_str()).unwrap_or(region);
     let text = schedule(&json!({"current":{"days":[day]},"emergency":snapshot["emergency"]}), sub);
+    let caption = update.map(|(kind, changed)| schedule_caption(kind, name, date, changed));
     if sub["view"] == "text" {
+        let text = if let Some(caption) = caption { format!("{caption}\n\n{text}") } else { text };
         enqueue(state, chat, text, Value::Null, silent);
         return true;
     }
     let payload = json!({"chat_id":chat,"text":text.chars().take(4000).collect::<String>(),"disable_notification":silent});
     state["queue"].as_array_mut().unwrap().push(json!({
-        "method":"sendPhoto","payload":payload,"photo":{
+        "method":"sendPhoto","payload":payload,"caption":caption,"photo":{
             "day":day,"previousDay":previous,"groups":selected,"view":sub["view"],
             "regionName":name,"emergency":snapshot["emergency"],"currentSlot":current_slot,"dayTitle":day_title
         }
     }));
     true
+}
+
+fn schedule_caption(kind: &str, name: &str, date: &str, changed: &[String]) -> String {
+    let date = date.split('-').rev().collect::<Vec<_>>().join("-");
+    let heading = if kind == "publication" {
+        format!("⚡ Додано графік на {date} · {name}")
+    } else {
+        format!("⚡ Графік оновлено · {name} · {date}\nЗмінилися черги: {}", changed.join(", "))
+    };
+    let heading: String = heading.chars().take(475).collect();
+    format!("{heading}\nhttps://yesvitlo.pp.ua")
 }
 
 fn answer(state: &mut Value, chat: i64, id: &str, text: Option<&str>) {
@@ -649,6 +672,14 @@ fn due(snapshot: &Value, group: &str, lead: i64, now: DateTime<Utc>, restored: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_captions_have_date_groups_and_site() {
+        assert_eq!(schedule_caption("publication", "Одеса та область", "2026-12-06", &[]),
+            "⚡ Додано графік на 06-12-2026 · Одеса та область\nhttps://yesvitlo.pp.ua");
+        assert_eq!(schedule_caption("schedule", "Одеса та область", "2026-12-06", &["4.2".into(), "5.1".into()]),
+            "⚡ Графік оновлено · Одеса та область · 06-12-2026\nЗмінилися черги: 4.2, 5.1\nhttps://yesvitlo.pp.ua");
+    }
 
     #[test]
     fn schedules_preserve_unknown_slots_and_skip_reminders_during_emergency() {

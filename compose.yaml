@@ -35,8 +35,12 @@ services:
       DTEK_PROXY_HEALTH_URL: "${DTEK_PROXY_HEALTH_URL:-}"
       DTEK_OPENVPN_PROXY_URL: "${DTEK_OPENVPN_PROXY_URL:-}"
       DTEK_OPENVPN_HEALTH_URL: "${DTEK_OPENVPN_HEALTH_URL:-}"
+      DTEK_PROXY_GATEWAY_URL: "${DTEK_PROXY_GATEWAY_URL:-}"
+      DTEK_PROXY_GATEWAY_KEY_FILE: "${DTEK_PROXY_GATEWAY_KEY_FILE:-}"
+      DTEK_PROXY_COUNTRIES: "${DTEK_PROXY_COUNTRIES:-UA}"
     volumes:
       - "./data/snapshots:/snapshots"
+      - "./secrets:/run/esvitlo-secrets:ro"
 
   notifications:
     <<: *runtime
