@@ -1,16 +1,16 @@
-# syntax=docker/dockerfile:1
-FROM node:24-bookworm-slim
+FROM rust:1-trixie AS build
+WORKDIR /build
+COPY Cargo.toml Cargo.lock regions.json ./
+COPY public/brand/mark.js ./public/brand/mark.js
+COPY src ./src
+RUN cargo test --locked --release && cargo build --locked --release
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY package*.json ./
-RUN --mount=type=secret,id=proxy_ca \
-    apt-get update && apt-get install -y --no-install-recommends chromium ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-    && NODE_EXTRA_CA_CERTS=/run/secrets/proxy_ca npm ci --omit=dev \
-    && npm cache clean --force \
-    && mkdir /app/data && chown node:node /app/data
-COPY --chown=node:node . .
-USER node
-ENV NODE_ENV=production PORT=3000 CHROMIUM_PATH=/usr/bin/chromium
+COPY --from=build /build/target/release/esvitlo-rust /usr/local/bin/esvitlo-rust
+COPY public ./public
+USER 65534:65534
+ENV ESVITLO_BIND=0.0.0.0:3000 ESVITLO_SNAPSHOTS=/snapshots
 EXPOSE 3000
-HEALTHCHECK --interval=30s --timeout=5s CMD node -e "fetch('http://localhost:3000/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
-CMD ["node","server.js"]
+CMD ["esvitlo-rust"]

@@ -1,9 +1,5 @@
-node_modules/
-.env
-.env.vpn
-.env.*.local
-data/
-.browsers/
-artifacts/
-*service-account*.json
-google-services.json
+/target/
+/fixtures/state-*.json
+/.env
+/data/
+/secrets/

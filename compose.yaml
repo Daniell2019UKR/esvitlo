@@ -1,16 +1,51 @@
+name: esvitlo
+
+x-runtime: &runtime
+  image: esvitlo:3.0.0
+  build: .
+  restart: unless-stopped
+  user: "${ESVITLO_UID:-65534}:${ESVITLO_GID:-65534}"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging:
+    options:
+      max-size: "10m"
+      max-file: "3"
+
 services:
   web:
-    build: .
-    init: true
-    restart: unless-stopped
+    <<: *runtime
     ports:
-      - "${PORT:-3000}:3000"
-    env_file: .env
+      - "127.0.0.1:${ESVITLO_PORT:-3000}:3000"
     environment:
-      PORT: 3000
-      DATA_DIR: /app/data
+      ESVITLO_ENABLE_CEK: "1"
+      ESVITLO_ENABLE_OPERATOR_ADDRESSES: "1"
+      ESVITLO_PUBLIC_BOT_USERNAME: "${ESVITLO_PUBLIC_BOT_USERNAME:-}"
     volumes:
-      - schedule-data:/app/data
-    shm_size: 256mb
-volumes:
-  schedule-data:
+      - "./data/snapshots:/snapshots:ro"
+
+  collector:
+    <<: *runtime
+    environment:
+      ESVITLO_BIND: "127.0.0.1:3000"
+      ESVITLO_COLLECT_MIRROR: "1"
+      ESVITLO_COLLECT_DTEK: "1"
+    volumes:
+      - "./data/snapshots:/snapshots"
+
+  notifications:
+    <<: *runtime
+    profiles: [notifications]
+    environment:
+      ESVITLO_BIND: "127.0.0.1:3000"
+      ESVITLO_ENABLE_CEK: "1"
+      ESVITLO_ENABLE_OPERATOR_ADDRESSES: "1"
+      ESVITLO_NOTIFICATION_STATE: "/notifications"
+      ESVITLO_TELEGRAM_TOKEN_FILE: "/run/esvitlo-secrets/telegram-token"
+      ESVITLO_FCM_PROJECT_ID: "${ESVITLO_FCM_PROJECT_ID:-}"
+      ESVITLO_FCM_CREDENTIALS_FILE: "/run/esvitlo-secrets/firebase.json"
+    volumes:
+      - "./data/snapshots:/snapshots:ro"
+      - "./data/notifications:/notifications"
+      - "./secrets:/run/esvitlo-secrets:ro"

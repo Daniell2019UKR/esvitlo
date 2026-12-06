@@ -1,0 +1,565 @@
+use std::{collections::HashMap, path::PathBuf, sync::{Arc, LazyLock}, time::Duration};
+
+use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
+use chrono_tz::Europe::Kyiv;
+use serde_json::{Map, Value, json};
+use crate::{SnapshotCache, emergency, notifications};
+
+const MIRROR: &str = "https://koly-svitlo.web.app/v1";
+const SOURCE: &str = "https://github.com/retro20201/svitlo-mirror";
+const COMMUNITY: &str = "https://raw.githubusercontent.com/yaroslav2901/OE_OUTAGE_DATA/main/data";
+const COMMUNITY_SOURCE: &str = "https://github.com/yaroslav2901/OE_OUTAGE_DATA";
+const PULSE: &str = "https://svitlopulse.andrewboyko.name/api/";
+const BACKUPS: &[(&str, &str)] = &[
+    ("zhytomyr", "Zhytomyroblenergo"),
+    ("zakarpattia", "Zakarpattiaoblenerho"),
+    ("ivano-frankivsk", "Prykarpattiaoblenerho"),
+    ("lviv", "Lvivoblenerho"),
+    ("zaporizhzhia", "Zaporizhzhiaoblenergo"),
+    ("poltava", "Poltavaoblenergo"),
+    ("rivne", "Rivneoblenergo"),
+    ("ternopil", "Ternopiloblenerho"),
+    ("khmelnytskyi", "Khmelnytskoblenerho"),
+    ("cherkasy", "Cherkasyoblenergo"),
+    ("chernihiv", "Chernihivoblenergo"),
+];
+const PERIOD: Duration = Duration::from_secs(180);
+const MAX_BYTES: usize = 1_000_000;
+const REGIONS: &[(&str, &str)] = &[
+    ("o", "odesa"), ("k", "kyiv"), ("kr", "kyiv-region"), ("dn", "dnipro"), ("d", "donetsk"),
+    ("cek", "cek"), ("vinnytsia", "vinnytsia"), ("volyn", "volyn"), ("zhytomyr", "zhytomyr"),
+    ("zakarpattia", "zakarpattia"), ("zaporizhzhia", "zaporizhzhia"),
+    ("ivano-frankivsk", "ivano-frankivsk"), ("kirovohrad", "kirovohrad"), ("lviv", "lviv"),
+    ("mykolaiv", "mykolaiv"), ("poltava", "poltava"), ("rivne", "rivne"), ("sumy", "sumy"),
+    ("ternopil", "ternopil"), ("kharkiv", "kharkiv"), ("khmelnytskyi", "khmelnytskyi"),
+    ("cherkasy", "cherkasy"), ("chernivtsi", "chernivtsi"), ("chernihiv", "chernihiv"),
+];
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+type Incoming = (Vec<Value>, Value, &'static str);
+
+pub struct Collector {
+    client: reqwest::Client,
+    data: PathBuf,
+    official: bool,
+    notification_preview: bool,
+    firebase: Option<Arc<notifications::Firebase>>,
+    official_pause: tokio::sync::Mutex<HashMap<&'static str, DateTime<Utc>>>,
+    pulse_cache: tokio::sync::Mutex<Option<(DateTime<Utc>, Incoming)>>,
+    snapshots: SnapshotCache,
+}
+
+impl Collector {
+    pub fn new(data: PathBuf, official: bool, notification_preview: bool, firebase: Option<Arc<notifications::Firebase>>, snapshots: SnapshotCache) -> Result<Self, reqwest::Error> {
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(8))
+            .user_agent(concat!("esvitlo-rust-preview/",env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(Self {
+            client, data, official, notification_preview, firebase, snapshots,
+            official_pause: tokio::sync::Mutex::new(HashMap::new()),
+            pulse_cache: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    pub async fn run(self) {
+        let collector = std::sync::Arc::new(self);
+        let mut token = tokio::time::interval(PERIOD);
+        token.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            token.tick().await;
+            let index = match collector.read(MIRROR, "index").await {
+                Ok(index) if index["regions"].is_array() => index,
+                Ok(_) => { eprintln!("mirror index: invalid schema"); Value::Null }
+                Err(error) => { eprintln!("mirror index: {error}"); Value::Null }
+            };
+            let refresh = Utc::now() + TimeDelta::seconds(PERIOD.as_secs() as i64);
+            let mut success = 0;
+            let mut attempted = 0;
+            let mut jobs = tokio::task::JoinSet::new();
+            let cycle_started = std::time::Instant::now();
+            for &(region, id) in REGIONS {
+                    if region == "d" && !collector.official { continue; }
+                    attempted += 1;
+                    let entry = index["regions"].as_array().into_iter().flatten().find(|entry| entry["id"] == id);
+                    let available = entry.is_none_or(|entry| {
+                        entry["stale"] != true && (region == "poltava" || entry["hasSchedule"] != false || entry["emergencySignal"] == true)
+                    });
+                    let collector = collector.clone();
+                    jobs.spawn(async move {
+                        match collector.poll(region, id, available, refresh).await {
+                            Ok(()) => true,
+                            Err(error) => { eprintln!("schedule {region}: {error}"); false }
+                        }
+                    });
+                    if jobs.len() == 4
+                        && let Some(result) = jobs.join_next().await {
+                        success += count_success(result);
+                    }
+            }
+            while let Some(result) = jobs.join_next().await {
+                success += count_success(result);
+            }
+            println!("schedule cycle: {success}/{attempted} regions accepted");
+            println!("schedule cycle duration: {} ms", cycle_started.elapsed().as_millis());
+        }
+    }
+
+    async fn read(&self, base: &str, id: &str) -> Result<Value, Error> {
+        Ok(serde_json::from_slice(&self.read_bytes(&format!("{base}/{id}.json")).await?)?)
+    }
+
+    async fn read_bytes(&self, url: &str) -> Result<Vec<u8>, Error> {
+        Self::response_bytes(self.client.get(url).send().await?, MAX_BYTES).await
+    }
+
+    async fn read_official(&self, url: &'static str, now: DateTime<Utc>) -> Result<Vec<u8>, Error> {
+        if self.official_pause.lock().await.get(url).is_some_and(|until| *until > now) {
+            return Err("operator cooldown active".into());
+        }
+        let response = self.client.get(url).send().await?;
+        if matches!(response.status().as_u16(), 403 | 429) {
+            let retry = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|header| header.to_str().ok());
+            let until = retry_until(now, retry);
+            self.official_pause.lock().await.insert(url, until);
+        }
+        Self::response_bytes(response, 4 * MAX_BYTES).await
+    }
+
+    async fn response_bytes(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, Error> {
+        if !response.status().is_success() { return Err(format!("HTTP {}", response.status().as_u16()).into()); }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > limit - bytes.len() { return Err("response exceeds size limit".into()); }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
+    async fn read_vinnytsia(&self, now: DateTime<Utc>) -> Result<Incoming, Error> {
+        let mut cache = self.pulse_cache.lock().await;
+        let dates = current_dates(now);
+        if let Some((at, incoming)) = &*cache {
+            if now - *at < TimeDelta::minutes(10) && current_dates(*at) == dates {
+                return if incoming.0.is_empty() { Err("regional Vinnytsia source unavailable".into()) } else { Ok(incoming.clone()) };
+            }
+        }
+        let mut days = Vec::new();
+        let mut revision = None;
+        for date in dates {
+            let mut groups = Map::new();
+            for group_number in 1..=6 {
+                let mut jobs = tokio::task::JoinSet::new();
+                for sub in 1..=2 {
+                    let client = self.client.clone();
+                    let date = date.clone();
+                    let group = format!("{group_number}.{sub}");
+                    jobs.spawn(async move {
+                        let url = format!("{PULSE}v1/history/plan/vinnytsiaoblenergo/{group}?date={date}");
+                        let response = client.get(url).send().await.ok()?;
+                        let bytes = Self::response_bytes(response, MAX_BYTES).await.ok()?;
+                        let payload: Value = serde_json::from_slice(&bytes).ok()?;
+                        let schedule = &payload["schedule"];
+                        let slots = pulse_slots(schedule, &date, &group)?;
+                        let update = schedule["source_updated_at"].as_str()
+                            .and_then(|v| DateTime::parse_from_rfc3339(v).ok()).map(|v| v.to_utc());
+                        Some((group, slots, update))
+                    });
+                }
+                while let Some(result) = jobs.join_next().await {
+                    if let Ok(Some((group, slots, update))) = result {
+                        revision = revision.max(update);
+                        groups.insert(group, json!(slots));
+                    }
+                }
+            }
+            if !groups.is_empty() { days.push(json!({"date":date,"groups":groups})); }
+        }
+        let incoming = (days, json!(revision.map(iso)), PULSE);
+        *cache = Some((now, incoming.clone()));
+        if incoming.0.is_empty() { Err("regional Vinnytsia source unavailable".into()) } else { Ok(incoming) }
+    }
+
+    async fn poll(&self, region: &str, id: &str, available: bool, refresh: DateTime<Utc>) -> Result<(), Error> {
+        let snapshot = self.data.join(format!("state-{region}.json"));
+        let mut state = match tokio::fs::read(&snapshot).await {
+            Ok(content) => serde_json::from_slice::<Value>(&content)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+            Err(error) => return Err(error.into()),
+        };
+        if !state.is_object() || state["current"]["region"].as_str().is_some_and(|code| code != region) {
+            return Err("invalid snapshot".into());
+        }
+        let before = (self.notification_preview || self.firebase.is_some()).then(|| state.clone());
+        let official_url = self.official.then(|| {
+            emergency::DTEK.iter().find(|(code, _)| *code == region).map(|(_, url)| *url)
+        }).flatten();
+        let checked_at = Utc::now();
+        let mut official = None;
+        let mut notice = Value::Null;
+        if let Some(url) = official_url {
+            match self.read_official(url, checked_at).await {
+                Ok(page) => {
+                    if let Ok(html) = std::str::from_utf8(&page) {
+                        notice = emergency::extract(html);
+                        official = emergency::fact(html)
+                            .and_then(|fact| feed(region, id, &json!({"fact":fact}), url, checked_at).ok());
+                    }
+                }
+                Err(error) => eprintln!("official source {region}: {error}"),
+            }
+        }
+        let incoming = if let Some(schedule) = official {
+            Ok(schedule)
+        } else if available && region != "d" {
+            self.read(MIRROR, id).await.and_then(|payload| {
+                if notice["active"].is_null() && payload["regionId"] == id && payload["meta"]["schemaVersion"] == "1.0.0" {
+                    notice = mirror_notice(&payload, checked_at);
+                }
+                feed(region, id, &payload, SOURCE, Utc::now())
+            })
+        } else { Err("no fresh schedule in mirror index".into()) };
+        let incoming = match (incoming, BACKUPS.iter().find(|(code, _)| *code == region)) {
+            (Err(primary), Some((_, id))) => self.read(COMMUNITY, id).await
+                .and_then(|payload| feed(region, id, &payload, COMMUNITY_SOURCE, Utc::now()))
+                .map_err(|backup| format!("mirror: {primary}; community: {backup}").into()),
+            (incoming, _) => incoming,
+        };
+        let incoming = if incoming.is_err() && region == "vinnytsia" {
+            self.read_vinnytsia(checked_at).await
+        } else { incoming };
+        if state["emergency"].is_object() || !notice["active"].is_null() || official_url.is_some() {
+            emergency::confirm(&mut state, notice, &iso(checked_at));
+        }
+        let now = Utc::now();
+        state["checkedAt"] = json!(iso(now));
+        state["api"] = json!({
+            "endpoint":"/api/v1/schedules","refreshIntervalSeconds":PERIOD.as_secs(),"nextRefreshAt":iso(refresh)
+        });
+        let result = match incoming {
+            Ok((days, update, source)) => {
+                if apply(&mut state, region, days, update, source, now) {
+                    state["lastSuccess"] = json!(iso(now));
+                    state["error"] = Value::Null;
+                    if source == COMMUNITY_SOURCE { println!("schedule {region}: community backup accepted"); }
+                    Ok(())
+                } else {
+                    state["error"] = json!(schedule_error(&state, now, "Джерело не підтвердило актуальність графіка."));
+                    Err("schedule revision not confirmed".into())
+                }
+            }
+            Err(error) => {
+                state["error"] = json!(schedule_error(&state, now, "Джерело тимчасово недоступне."));
+                Err(error)
+            }
+        };
+        let temp = snapshot.with_extension("tmp");
+        tokio::fs::write(&temp, serde_json::to_vec(&state)?).await?;
+        {
+            let mut cache = self.snapshots.lock().await;
+            tokio::fs::rename(&temp, &snapshot).await?;
+            cache.remove(region);
+        }
+        if let Some(before) = before {
+            let events = notifications::push_events(&before, &state, region, &current_dates(now));
+            if self.notification_preview {
+                for event in &events {
+                    println!("notification preview: FCM {} {}", event.kind, event.topic);
+                }
+            }
+            if let Some(firebase) = &self.firebase {
+                static CATALOG: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("../regions.json")).unwrap());
+                let title = CATALOG["regions"].as_array().into_iter().flatten().find(|entry| entry["code"] == region)
+                    .and_then(|entry| entry["name"].as_str()).unwrap_or("єСвітло");
+                firebase.deliver(region, title, &events).await;
+            }
+        }
+        result
+    }
+}
+
+fn count_success(result: Result<bool, tokio::task::JoinError>) -> usize {
+    match result {
+        Ok(success) => usize::from(success),
+        Err(error) => {
+            eprintln!("mirror worker: {error}");
+            0
+        }
+    }
+}
+
+fn schedule_error(state: &Value, now: DateTime<Utc>, context: &str) -> String {
+    let dates = current_dates(now);
+    let saved = state["current"]["days"].as_array().is_some_and(|days| {
+        days.iter().any(|day| dates.iter().any(|date| day["date"] == *date))
+    });
+    let detail = if saved { "Показуємо останній збережений графік." } else { "Актуального збереженого графіка немає." };
+    format!("{context} {detail}")
+}
+
+fn feed(region: &str, id: &str, payload: &Value, source: &'static str, now: DateTime<Utc>) -> Result<Incoming, Error> {
+    if source == SOURCE && (payload["regionId"] != id || payload["meta"]["schemaVersion"] != "1.0.0") {
+        return Err("unexpected feed identity or version".into());
+    }
+    let days = normalize(region, &payload["fact"], now);
+    if days.is_empty() { return Err("no current schedule in feed".into()); }
+    Ok((days, payload["fact"]["update"].clone(), source))
+}
+
+fn retry_until(now: DateTime<Utc>, retry: Option<&str>) -> DateTime<Utc> {
+    let fallback = now + TimeDelta::minutes(5);
+    let indicated = retry.and_then(|value| {
+        value.parse::<i64>().ok().filter(|seconds| *seconds >= 0)
+            .and_then(TimeDelta::try_seconds).and_then(|delay| now.checked_add_signed(delay))
+            .or_else(|| DateTime::parse_from_rfc2822(value).ok().map(|date| date.to_utc()))
+    });
+    indicated.map_or(fallback, |until| until.max(fallback))
+}
+
+fn mirror_notice(payload: &Value, now: DateTime<Utc>) -> Value {
+    let mirrored = payload["mirroredAt"].as_str().and_then(|text| DateTime::parse_from_rfc3339(text).ok());
+    let fresh = mirrored.is_some_and(|at| (TimeDelta::zero()..TimeDelta::hours(2)).contains(&(now - at.to_utc())));
+    let today = now.with_timezone(&Kyiv).date_naive();
+    let reported = payload["fact"]["emergency"].as_array().is_some_and(|dates| {
+        dates.iter().filter_map(Value::as_i64).filter_map(|epoch| DateTime::from_timestamp(epoch, 0))
+            .any(|at| at.with_timezone(&Kyiv).date_naive() == today)
+    });
+    if fresh && reported && let Some(note) = payload["fact"]["emergencyNote"].as_str().map(str::trim).filter(|note| !note.is_empty()) {
+        let notice = emergency::classify(note.chars().take(1000).collect());
+        if notice["active"] == true { return notice; }
+    }
+    Value::Null
+}
+
+fn pulse_slots(schedule: &Value, date: &str, group: &str) -> Option<Vec<Value>> {
+    if schedule["operator_id"] != "vinnytsiaoblenergo" || schedule["group_code"] != group || schedule["date"] != date
+        || schedule["status"] != "applies"
+    {
+        return None;
+    }
+    let day = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+    let minutes = |value: &Value| {
+        let text = value.as_str()?;
+        DateTime::parse_from_rfc3339(text).ok()?;
+        let date = NaiveDate::parse_from_str(text.get(..10)?, "%Y-%m-%d").ok()?;
+        let hours = text.get(11..13)?.parse::<i64>().ok()?;
+        let minutes = text.get(14..16)?.parse::<i64>().ok()?;
+        Some((date - day).num_days() * 1440 + hours * 60 + minutes)
+    };
+    let mut slots = vec![json!(true);48];
+    for interval in schedule["slots"].as_array()? {
+        let start = minutes(&interval["start"])?;
+        let end = minutes(&interval["end"])?;
+        if start < 0 || end > 1440 || start >= end { return None; }
+        for i in start / 30..(end + 29) / 30 {
+            slots[i as usize] = if interval["kind"] == "off" && start <= i * 30 && end >= (i + 1) * 30 {
+                json!(false)
+            } else { Value::Null };
+        }
+    }
+    Some(slots)
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn vinnytsia_keeps_partial_slots_unknown_and_rejects_other_groups() {
+        let schedule = json!({
+            "operator_id":"vinnytsiaoblenergo","group_code":"2.1","date":"2026-12-05","status":"applies",
+            "slots":[{"kind":"off","start":"2026-12-05T00:10:00+02:00","end":"2026-12-05T01:00:00+02:00"}]
+        });
+        let slots = pulse_slots(&schedule, "2026-12-05", "2.1").unwrap();
+        assert_eq!(slots[..3], [Value::Null, json!(false), json!(true)]);
+        assert!(pulse_slots(&schedule, "2026-12-05", "2.2").is_none());
+    }
+
+    #[test]
+    fn mirror_notice_requires_fresh_report_and_operator_pause_respects_retry_after() {
+        let now: DateTime<Utc> = "2026-12-05T10:00:00Z".parse().unwrap();
+        let mut data = json!({"mirroredAt":"2026-12-05T09:00:00Z","fact":{
+            "emergency":[now.timestamp()],"emergencyNote":"У районі тривають екстрені відключення."
+        }});
+        assert_eq!(mirror_notice(&data, now)["active"], true);
+        data["mirroredAt"] = json!("2026-12-05T06:00:00Z");
+        assert!(mirror_notice(&data, now).is_null());
+        assert_eq!(retry_until(now, Some("20")), now + TimeDelta::minutes(5));
+        assert_eq!(retry_until(now, Some("900")), now + TimeDelta::minutes(15));
+    }
+}
+
+fn iso(date: DateTime<Utc>) -> String { date.to_rfc3339_opts(SecondsFormat::Millis, true) }
+
+fn current_dates(now: DateTime<Utc>) -> [String;2] {
+    let date = now.with_timezone(&Kyiv).date_naive();
+    [date.to_string(), (date + TimeDelta::days(1)).to_string()]
+}
+
+fn normalize(region: &str, fact: &Value, now: DateTime<Utc>) -> Vec<Value> {
+    let dates = current_dates(now);
+    let convert_date = |epoch| -> Option<String> {
+        let date = DateTime::from_timestamp(epoch, 0)?.with_timezone(&Kyiv).date_naive().to_string();
+        dates.contains(&date).then_some(date)
+    };
+    let mut normalized = std::collections::BTreeMap::<String,Map<String, Value>>::new();
+    if let Some(days) = fact["data"].as_object() {
+        for (epoch, data) in days {
+            let Some(date) = epoch.parse().ok().and_then(convert_date) else { continue; };
+            let Some(data) = data.as_object() else { continue; };
+            let groups = data.iter().filter_map(|(key, hours)| {
+                let name = key.strip_prefix("GPV").filter(|name| valid_group(name)).or_else(|| {
+                    (region == "chernivtsi" && key.strip_prefix("CV")
+                        .is_some_and(|number| (1..=12).any(|i| number == i.to_string()))).then_some(key.as_str())
+                })?;
+                if region == "dn" && name.starts_with("100") { return None; }
+                let slots = (1..=24).flat_map(|hour| hour_slots(hours.get(hour.to_string()).and_then(Value::as_str),region))
+                    .collect::<Vec<_>>();
+                slots.iter().any(Option::is_some).then(|| (name.to_owned(),json!(slots)))
+            }).collect::<Map<_,_>>();
+            if !groups.is_empty() { normalized.insert(date, groups); }
+        }
+    }
+    if region == "poltava" {
+        for value in fact["quiet"].as_array().into_iter().flatten() {
+            let Some(date) = value.as_i64().or_else(|| value.as_str()?.parse().ok()).and_then(convert_date) else { continue; };
+            normalized.entry(date).or_insert_with(|| (1..=6)
+                .flat_map(|i| [format!("{i}.1"),format!("{i}.2")])
+                .map(|name| (name,json!(vec![true;48]))).collect());
+        }
+    }
+    normalized.into_iter().map(|(date, groups)| json!({"date":date,"groups":groups})).collect()
+}
+
+fn valid_group(name: &str) -> bool {
+    name.split_once('.').is_some_and(|(group, sub)| {
+        [group, sub].iter().all(|value| (1..=2).contains(&value.len()) && !value.starts_with('0')
+            && value.bytes().all(|byte| byte.is_ascii_digit()))
+    })
+}
+
+fn hour_slots(state: Option<&str>, region: &str) -> [Option<bool>; 2] {
+    let on = Some(true);
+    let off = Some(false);
+    let possible = (region == "mykolaiv").then_some(true);
+    match state {
+        Some("yes") => [on, on],
+        Some("no") => [off, off],
+        Some("second") => [on, off],
+        Some("first") => [off, on],
+        Some("maybe") => [possible, possible],
+        Some("mfirst") => [possible, on],
+        Some("msecond") => [on, possible],
+        _ => [None, None],
+    }
+}
+
+fn revision(value: &Value) -> Option<NaiveDateTime> {
+    let text = value.as_str()?.trim();
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(text) {
+        return Some(parsed.with_timezone(&Kyiv).naive_local());
+    }
+    ["%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%d.%m.%Y, %H:%M"]
+        .iter().find_map(|format| NaiveDateTime::parse_from_str(text,format).ok())
+}
+
+fn apply(state: &mut Value, region: &str, days: Vec<Value>, update: Value, source: &str, now: DateTime<Utc>) -> bool {
+    let old = &state["current"];
+    let old_days = old["days"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let previous_versions = &state["mirrorVersions"];
+    let mut versions = Map::new();
+    let mut pending = Map::new();
+    let mut retained = Vec::new();
+    let mut merged = Vec::new();
+    let mut accepted = false;
+    for date in current_dates(now) {
+        let saved = old_days.iter().find(|day| day["date"] == date);
+        let candidate = days.iter().find(|day| day["date"] == date);
+        let old_version = previous_versions.get(&date).unwrap_or(&old["sourceUpdatedAt"]);
+        let use_candidate = candidate.is_some_and(|candidate| {
+            let Some(saved) = saved else { return true; };
+            match (revision(old_version), revision(&update)) {
+                (Some(old), Some(new)) => new > old || candidate == saved && new == old,
+                (Some(_), None) => candidate == saved,
+                (_, Some(_)) => true,
+                (None, None) => candidate == saved || state["mirrorPending"].get(&date) == Some(candidate),
+            }
+        });
+        if let Some(candidate) = candidate.filter(|_|use_candidate) {
+            accepted = true;
+            versions.insert(date, if !update.is_null() { update.clone() } else { old_version.clone() });
+            merged.push(candidate.clone());
+        } else if let Some(saved) = saved {
+            if let Some(candidate) = candidate.filter(|_| revision(old_version).is_none() && revision(&update).is_none()) {
+                pending.insert(date.clone(), candidate.clone());
+            }
+            versions.insert(date.clone(), old_version.clone());
+            retained.push(date);
+            merged.push(saved.clone());
+        }
+    }
+    if !merged.is_empty() {
+        let provenance = if accepted { json!(source) } else { old["dataSource"].clone() };
+        let published = if accepted { update } else { old["sourceUpdatedAt"].clone() };
+        let changed = old_days != merged.as_slice();
+        let received = if changed || old["receivedAt"].is_null() { json!(iso(now)) } else { old["receivedAt"].clone() };
+        if changed { state["previous"] = state["current"].clone(); }
+        state["current"] = json!({
+            "region":region,"days":merged,"retainedDates":retained,"receivedAt":received,
+            "sourceUpdatedAt":published,"dataSource":provenance
+        });
+    }
+    state["mirrorVersions"] = json!(versions);
+    state["mirrorPending"] = json!(pending);
+    accepted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now() -> DateTime<Utc> { "2026-12-04T12:00:00Z".parse().unwrap() }
+
+    #[test]
+    fn normalizes_slots_and_operator_specific_groups() {
+        let payload = json!({"data":{"1796335200":{
+            "CV1":{"1":"second","2":"mfirst"},"CV13":{"1":"no"},"GPV1.0":{"1":"no"}
+        }}});
+        let days = normalize("chernivtsi",&payload,now());
+        assert_eq!(days[0]["date"],"2026-12-04");
+        assert_eq!(&days[0]["groups"]["CV1"].as_array().unwrap()[..4], &[json!(true),json!(false),Value::Null,json!(true)]);
+        assert!(days[0]["groups"].get("CV13").is_none());
+        assert!(days[0]["groups"].get("1.0").is_none());
+    }
+
+    #[test]
+    fn never_replaces_a_newer_version_and_confirms_undated_changes() {
+        let date = "2026-12-04";
+        let day = |on| json!({"date":date,"groups":{"1.1":[on]}});
+        let mut state = json!({});
+        assert!(apply(&mut state,"o",vec![day(true)],json!("04.12.2026 11:00"),SOURCE,now()));
+        assert!(!apply(&mut state,"o",vec![day(false)],json!("04.12.2026 10:00"),COMMUNITY_SOURCE,now()));
+        assert_eq!(state["current"]["days"][0],day(true));
+        assert_eq!(state["current"]["dataSource"],SOURCE);
+        assert_eq!(state["current"]["sourceUpdatedAt"],"04.12.2026 11:00");
+        let mut unversioned = json!({});
+        assert!(apply(&mut unversioned,"o",vec![day(true)],Value::Null,SOURCE,now()));
+        assert!(!apply(&mut unversioned,"o",vec![day(false)],Value::Null,COMMUNITY_SOURCE,now()));
+        assert!(apply(&mut unversioned,"o",vec![day(false)],Value::Null,COMMUNITY_SOURCE,now()));
+        assert_eq!(unversioned["current"]["days"][0], day(false));
+        assert_eq!(unversioned["previous"]["days"][0], day(true));
+    }
+
+    #[test]
+    fn recognizes_community_payload_without_mirror_schema() {
+        let payload = json!({"fact":{"data":{"1796335200":{"GPV1.1":{"1":"no"}}}}});
+        assert!(feed("zhytomyr","zhytomyr",&payload,SOURCE,now()).is_err());
+        let (days,_,source) = feed("zhytomyr","Zhytomyroblenergo",&payload,COMMUNITY_SOURCE,now()).unwrap();
+        assert_eq!(days[0]["groups"]["1.1"][0],false);
+        assert_eq!(source,COMMUNITY_SOURCE);
+        assert!(feed("zhytomyr","Zhytomyroblenergo",&json!({}),COMMUNITY_SOURCE,now()).is_err());
+    }
+}

@@ -1,0 +1,149 @@
+{
+  "defaultRegion": "o",
+  "regions": [
+    {
+      "code": "o",
+      "name": "Одеса та область",
+      "source": "https://www.dtek-oem.com.ua/ua/shutdowns",
+      "addressLookup": true
+    },
+    {
+      "code": "k",
+      "name": "Київ",
+      "source": "https://www.dtek-kem.com.ua/ua/shutdowns",
+      "addressLookup": false
+    },
+    {
+      "code": "kr",
+      "name": "Київська область",
+      "source": "https://www.dtek-krem.com.ua/ua/shutdowns",
+      "addressLookup": false
+    },
+    {
+      "code": "dn",
+      "name": "Дніпропетровська область · ДТЕК",
+      "source": "https://www.dtek-dnem.com.ua/ua/shutdowns",
+      "addressLookup": false
+    },
+    {
+      "code": "d",
+      "name": "Донецька область",
+      "source": "https://www.dtek-dem.com.ua/ua/shutdowns",
+      "addressLookup": false
+    },
+    {
+      "code": "vinnytsia",
+      "name": "Вінницька область",
+      "source": "https://disconnection.voe.com.ua/",
+      "addressLookup": false
+    },
+    {
+      "code": "volyn",
+      "name": "Волинська область",
+      "source": "https://energy.volyn.ua/",
+      "addressLookup": false
+    },
+    {
+      "code": "cek",
+      "name": "Дніпропетровська область · ЦЕК",
+      "source": "https://cek.dp.ua/",
+      "addressLookup": true
+    },
+    {
+      "code": "zhytomyr",
+      "name": "Житомирська область",
+      "source": "https://www.ztoe.com.ua/",
+      "addressLookup": false
+    },
+    {
+      "code": "zakarpattia",
+      "name": "Закарпатська область",
+      "source": "https://zakarpat.energy/customers/break-in-electricity-supply/",
+      "addressLookup": false
+    },
+    {
+      "code": "zaporizhzhia",
+      "name": "Запорізька область",
+      "source": "https://www.zoe.com.ua/",
+      "addressLookup": false
+    },
+    {
+      "code": "ivano-frankivsk",
+      "name": "Івано-Франківська область",
+      "source": "https://svitlo.oe.if.ua/",
+      "addressLookup": false
+    },
+    {
+      "code": "kirovohrad",
+      "name": "Кіровоградська область",
+      "source": "https://kiroe.com.ua/",
+      "addressLookup": false
+    },
+    {
+      "code": "lviv",
+      "name": "Львівська область",
+      "source": "https://poweron.loe.lviv.ua/",
+      "addressLookup": false
+    },
+    {
+      "code": "mykolaiv",
+      "name": "Миколаївська область",
+      "source": "https://off.energy.mk.ua/",
+      "addressLookup": true
+    },
+    {
+      "code": "poltava",
+      "name": "Полтавська область",
+      "source": "https://www.poe.pl.ua/",
+      "addressLookup": false
+    },
+    {
+      "code": "rivne",
+      "name": "Рівненська область",
+      "source": "https://www.ez.rv.ua/grafiky-pogodynnyh-vidklyuchen/",
+      "addressLookup": false
+    },
+    {
+      "code": "sumy",
+      "name": "Сумська область",
+      "source": "https://www.soe.com.ua/",
+      "addressLookup": false
+    },
+    {
+      "code": "ternopil",
+      "name": "Тернопільська область",
+      "source": "https://www.toe.com.ua/",
+      "addressLookup": false
+    },
+    {
+      "code": "kharkiv",
+      "name": "Харківська область",
+      "source": "https://www.oblenergo.kharkov.ua/",
+      "addressLookup": false
+    },
+    {
+      "code": "khmelnytskyi",
+      "name": "Хмельницька область",
+      "source": "https://hoe.com.ua/",
+      "addressLookup": false
+    },
+    {
+      "code": "cherkasy",
+      "name": "Черкаська область",
+      "source": "https://www.cherkasyoblenergo.com/",
+      "addressLookup": false
+    },
+    {
+      "code": "chernivtsi",
+      "name": "Чернівецька область",
+      "source": "https://oblenergo.cv.ua/shutdowns/",
+      "addressLookup": false
+    },
+    {
+      "code": "chernihiv",
+      "name": "Чернігівська область",
+      "source": "https://chernihivoblenergo.com.ua/",
+      "addressLookup": false
+    }
+  ]
+}

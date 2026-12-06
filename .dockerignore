@@ -1,10 +1,7 @@
-node_modules/
-.env
-.env.vpn
-.env.*.local
-data/
-.browsers/
-artifacts/
+target/
+fixtures/
+tests/
 .git/
-*service-account*.json
-google-services.json
+.env
+data/
+secrets/
