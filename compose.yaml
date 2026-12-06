@@ -31,6 +31,10 @@ services:
       ESVITLO_BIND: "127.0.0.1:3000"
       ESVITLO_COLLECT_MIRROR: "1"
       ESVITLO_COLLECT_DTEK: "1"
+      DTEK_PROXY_URL: "${DTEK_PROXY_URL:-}"
+      DTEK_PROXY_HEALTH_URL: "${DTEK_PROXY_HEALTH_URL:-}"
+      DTEK_OPENVPN_PROXY_URL: "${DTEK_OPENVPN_PROXY_URL:-}"
+      DTEK_OPENVPN_HEALTH_URL: "${DTEK_OPENVPN_HEALTH_URL:-}"
     volumes:
       - "./data/snapshots:/snapshots"
 

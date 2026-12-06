@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::PathBuf, sync::{Arc, LazyLock}, time::Duration};
+use std::{collections::HashMap, env, path::PathBuf, sync::{Arc, LazyLock}, time::{Duration, Instant}};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
 use chrono_tz::Europe::Kyiv;
@@ -37,6 +37,14 @@ const REGIONS: &[(&str, &str)] = &[
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Incoming = (Vec<Value>, Value, &'static str);
+const PROXY_RETRY: Duration = Duration::from_secs(60);
+
+struct OfficialProxy {
+    name: &'static str,
+    client: reqwest::Client,
+    health: Option<reqwest::Url>,
+    retry_at: tokio::sync::Mutex<Option<Instant>>,
+}
 
 pub struct Collector {
     client: reqwest::Client,
@@ -45,22 +53,41 @@ pub struct Collector {
     notification_preview: bool,
     firebase: Option<Arc<notifications::Firebase>>,
     official_pause: tokio::sync::Mutex<HashMap<&'static str, DateTime<Utc>>>,
+    official_next: tokio::sync::Mutex<HashMap<&'static str, usize>>,
+    official_proxies: Vec<OfficialProxy>,
+    health_client: reqwest::Client,
     pulse_cache: tokio::sync::Mutex<Option<(DateTime<Utc>, Incoming)>>,
     snapshots: SnapshotCache,
 }
 
 impl Collector {
-    pub fn new(data: PathBuf, official: bool, notification_preview: bool, firebase: Option<Arc<notifications::Firebase>>, snapshots: SnapshotCache) -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(8))
-            .user_agent(concat!("esvitlo-rust-preview/",env!("CARGO_PKG_VERSION")))
-            .build()?;
+    pub fn new(data: PathBuf, official: bool, notification_preview: bool, firebase: Option<Arc<notifications::Firebase>>, snapshots: SnapshotCache) -> Result<Self, Box<dyn std::error::Error>> {
+        let client = collector_client().build()?;
+        let health_client = reqwest::Client::builder().no_proxy()
+            .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(3)).build()?;
+        let mut official_proxies = Vec::new();
+        for (name, proxy_env, health_env) in [
+            ("openvpn", "DTEK_OPENVPN_PROXY_URL", "DTEK_OPENVPN_HEALTH_URL"),
+            ("vpn", "DTEK_PROXY_URL", "DTEK_PROXY_HEALTH_URL"),
+        ] {
+            if !official { break; }
+            let Some(url) = env::var(proxy_env).ok().filter(|url| !url.is_empty()) else { continue };
+            let proxy = reqwest::Proxy::https(url.as_str()).map_err(|_| format!("invalid {proxy_env}"))?;
+            let health = env::var(health_env).ok().filter(|url| !url.is_empty()).map(|url| {
+                let url = reqwest::Url::parse(&url).map_err(|_| format!("invalid {health_env}"))?;
+                if !matches!(url.scheme(), "http" | "https") || url.host().is_none() || !url.username().is_empty() || url.password().is_some() {
+                    return Err(format!("invalid {health_env}"));
+                }
+                Ok(url)
+            }).transpose()?;
+            official_proxies.push(OfficialProxy {
+                name, client: collector_client().proxy(proxy).build()?, health, retry_at: Default::default(),
+            });
+        }
         Ok(Self {
-            client, data, official, notification_preview, firebase, snapshots,
+            client, data, official, notification_preview, firebase, snapshots, official_proxies, health_client,
             official_pause: tokio::sync::Mutex::new(HashMap::new()),
+            official_next: Default::default(),
             pulse_cache: tokio::sync::Mutex::new(None),
         })
     }
@@ -120,13 +147,44 @@ impl Collector {
         if self.official_pause.lock().await.get(url).is_some_and(|until| *until > now) {
             return Err("operator cooldown active".into());
         }
-        let response = self.client.get(url).send().await?;
-        if matches!(response.status().as_u16(), 403 | 429) {
+        let count = self.official_proxies.len() + 1;
+        let first = {
+            let mut starts = self.official_next.lock().await;
+            let next = starts.entry(url).or_default();
+            let first = *next;
+            *next = next_route(first, 1, count);
+            first
+        };
+        for offset in 0..count {
+            let index = next_route(first, offset, count);
+            let proxy = index.checked_sub(1).map(|i| &self.official_proxies[i]);
+            if let Some(proxy) = proxy && !proxy.ready(&self.health_client).await {
+                continue;
+            }
+            let client = proxy.map_or(&self.client, |proxy| &proxy.client);
+            let route = proxy.map_or("direct", |proxy| proxy.name);
+            let response = match client.get(url).send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    if let Some(proxy) = proxy { proxy.cooldown().await; }
+                    eprintln!("official source {url}: {route} transport failed (timeout={})", error.is_timeout());
+                    continue;
+                }
+            };
+            let status = response.status();
             let retry = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|header| header.to_str().ok());
-            let until = retry_until(now, retry);
-            self.official_pause.lock().await.insert(url, until);
+            if pauses_routes(status.as_u16(), retry.is_some()) {
+                self.official_pause.lock().await.insert(url, retry_until(Utc::now(), retry));
+            } else if status.is_server_error() {
+                eprintln!("official source {url}: {route} HTTP {status}");
+                continue;
+            }
+            if !self.official_proxies.is_empty() {
+                println!("official source {url}: route={route} HTTP {}", status.as_u16());
+            }
+            return Self::response_bytes(response, 4 * MAX_BYTES).await;
         }
-        Self::response_bytes(response, 4 * MAX_BYTES).await
+        Err("official routes unavailable".into())
     }
 
     async fn response_bytes(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, Error> {
@@ -281,6 +339,43 @@ impl Collector {
     }
 }
 
+fn collector_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().no_proxy().https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(8))
+        .user_agent(concat!("esvitlo-rust/",env!("CARGO_PKG_VERSION")))
+}
+
+fn next_route(first: usize, offset: usize, count: usize) -> usize { (first + offset) % count }
+
+fn pauses_routes(status: u16, retry_after: bool) -> bool {
+    matches!(status, 403 | 429) || (500..600).contains(&status) && retry_after
+}
+
+impl OfficialProxy {
+    async fn ready(&self, client: &reqwest::Client) -> bool {
+        let mut retry = self.retry_at.lock().await;
+        if retry.is_some_and(|at| at > Instant::now()) { return false; }
+        let Some(health) = &self.health else { return true };
+        let healthy = async {
+            let response = client.get(health.clone()).send().await.ok()?;
+            let body = Collector::response_bytes(response, 4096).await.ok()?;
+            let status: Value = serde_json::from_slice(&body).ok()?;
+            (status["healthy"] == true).then_some(())
+        }.await.is_some();
+        if !healthy {
+            *retry = Some(Instant::now() + PROXY_RETRY);
+            eprintln!("official proxy {}: health check failed", self.name);
+        }
+        healthy
+    }
+
+    async fn cooldown(&self) {
+        *self.retry_at.lock().await = Some(Instant::now() + PROXY_RETRY);
+    }
+}
+
 fn count_success(result: Result<bool, tokio::task::JoinError>) -> usize {
     match result {
         Ok(success) => usize::from(success),
@@ -366,6 +461,15 @@ fn pulse_slots(schedule: &Value, date: &str, group: &str) -> Option<Vec<Value>> 
 #[cfg(test)]
 mod source_tests {
     use super::*;
+
+    #[test]
+    fn rotates_routes_and_preserves_operator_cooldowns() {
+        assert_eq!((0..3).map(|offset| next_route(2, offset, 3)).collect::<Vec<_>>(), [2,0,1]);
+        assert_eq!(next_route(0, 1, 1), 0);
+        assert!(pauses_routes(403, false) && pauses_routes(429, false));
+        assert!(pauses_routes(503, true));
+        assert!(!pauses_routes(502, false));
+    }
 
     #[test]
     fn vinnytsia_keeps_partial_slots_unknown_and_rejects_other_groups() {
