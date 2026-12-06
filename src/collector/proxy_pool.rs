@@ -1,10 +1,22 @@
-use std::{collections::{HashMap, HashSet}, env, net::{IpAddr, SocketAddr}};
+use std::{collections::{HashMap, HashSet, VecDeque}, env, net::{IpAddr, SocketAddr}};
 
 use super::{Collector, Duration, Instant, PROXY_RETRY, collector_client};
 use tokio::sync::Mutex;
 
 const EU: &str = "AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE";
 const MAX_ATTEMPTS: usize = 4;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct Route {
+    address: SocketAddr,
+    scheme: &'static str,
+}
+
+impl Route {
+    fn proxy(self) -> Result<reqwest::Proxy, reqwest::Error> {
+        reqwest::Proxy::https(format!("{}://{}", self.scheme, self.address))
+    }
+}
 
 pub struct Pool {
     endpoint: reqwest::Url,
@@ -17,9 +29,9 @@ pub struct Pool {
 #[derive(Default)]
 struct State {
     refresh_at: Option<Instant>,
-    routes: Vec<SocketAddr>,
+    routes: Vec<Route>,
     next: usize,
-    blocked: HashMap<SocketAddr, Instant>,
+    blocked: HashMap<Route, Instant>,
 }
 
 impl Pool {
@@ -47,7 +59,7 @@ impl Pool {
         Ok(Some(Self { endpoint, key, client, countries, state: Mutex::default() }))
     }
 
-    pub async fn routes(&self) -> Vec<(SocketAddr, reqwest::Client)> {
+    pub(super) async fn routes(&self) -> Vec<(Route, reqwest::Client)> {
         let mut state = self.state.lock().await;
         if state.refresh_at.is_none_or(|at| at <= Instant::now()) {
             let list = async {
@@ -60,25 +72,26 @@ impl Pool {
             state.refresh_at = Some(Instant::now() + Duration::from_secs(30));
         }
         state.blocked.retain(|_, until| *until > Instant::now());
-        state.take().into_iter().filter_map(|address| {
-            let proxy = reqwest::Proxy::https(format!("http://{address}")).ok()?;
-            Some((address, collector_client().timeout(Duration::from_secs(4)).proxy(proxy).build().ok()?))
+        state.take().into_iter().filter_map(|route| {
+            let client = collector_client().timeout(Duration::from_secs(4))
+                .proxy(route.proxy().ok()?).build().ok()?;
+            Some((route, client))
         }).collect()
     }
 
-    pub async fn cooldown(&self, address: SocketAddr) {
-        self.state.lock().await.blocked.insert(address, Instant::now() + PROXY_RETRY);
+    pub(super) async fn cooldown(&self, route: Route) {
+        self.state.lock().await.blocked.insert(route, Instant::now() + PROXY_RETRY);
     }
 }
 
 impl State {
-    fn take(&mut self) -> Vec<SocketAddr> {
+    fn take(&mut self) -> Vec<Route> {
         let len = self.routes.len();
         if len == 0 { return Vec::new(); }
         let first = self.next % len;
         self.next = (first + 1) % len;
         self.routes.iter().cycle().skip(first).take(len)
-            .filter(|address| !self.blocked.contains_key(address)).take(MAX_ATTEMPTS).copied().collect()
+            .filter(|route| !self.blocked.contains_key(route)).take(MAX_ATTEMPTS).copied().collect()
     }
 }
 
@@ -94,16 +107,35 @@ fn allowed_countries(input: &str) -> Result<HashSet<String>, &'static str> {
     Ok(countries)
 }
 
-fn parse_routes(input: &str, countries: &HashSet<String>) -> Vec<SocketAddr> {
+fn parse_routes(input: &str, countries: &HashSet<String>) -> Vec<Route> {
     let mut seen = HashSet::new();
-    input.lines().filter_map(|line| {
+    let mut by_protocol: [VecDeque<Route>; 3] = Default::default();
+    for line in input.lines() {
         let mut fields = line.split(';');
-        let address: SocketAddr = fields.next()?.parse().ok()?;
-        let country = fields.next()?;
-        let kind = fields.nth(1)?;
-        (kind == "HTTPS" && countries.contains(country) && public_ip(address.ip()) && address.port() != 0 && seen.insert(address))
-            .then_some(address)
-    }).take(512).collect()
+        let Some(address) = fields.next().and_then(|value| value.parse::<SocketAddr>().ok()) else { continue };
+        if !fields.next().is_some_and(|country| countries.contains(country))
+            || !public_ip(address.ip()) || address.port() == 0
+        {
+            continue;
+        }
+        let (protocol, scheme) = match fields.nth(1) {
+            // The index uses HTTPS for an HTTP proxy capable of tunneling TLS.
+            Some("HTTP" | "HTTPS") => (0, "http"),
+            Some("SOCKS4") => (1, "socks4"),
+            Some("SOCKS4A") => (1, "socks4a"),
+            Some("SOCKS5" | "SOCKS5H") => (2, "socks5h"),
+            _ => continue,
+        };
+        let route = Route { address, scheme };
+        if by_protocol[protocol].len() < 512 && seen.insert(route) {
+            by_protocol[protocol].push_back(route);
+        }
+    }
+    let mut routes = Vec::new();
+    while routes.len() < 512 && by_protocol.iter().any(|queue| !queue.is_empty()) {
+        routes.extend(by_protocol.iter_mut().filter_map(VecDeque::pop_front).take(512 - routes.len()));
+    }
+    routes
 }
 
 fn public_ip(ip: IpAddr) -> bool {
@@ -137,5 +169,21 @@ mod tests {
         assert_eq!(pool.take(), [routes[1], routes[0]]);
         pool.blocked.insert(routes[0], Instant::now() + PROXY_RETRY);
         assert_eq!(pool.take(), [routes[1]]);
+    }
+
+    #[test]
+    fn mixes_protocols_even_when_the_feed_groups_them() {
+        let countries = allowed_countries("UA,EU").unwrap();
+        let routes = parse_routes(
+            "8.8.8.8:80;UA;10;HTTP\n8.8.8.8:80;UA;10;HTTPS\n1.1.1.1:443;PL;12;HTTPS\n1.1.1.1:80;PL;12;HTTP\n8.8.8.8:80;UA;14;SOCKS4\n8.8.4.4:1080;DE;14;SOCKS4A\n9.9.9.9:1080;PL;16;SOCKS5\n8.8.4.4:1080;GB;18;SOCKS5",
+            &countries,
+        );
+        assert_eq!(routes.iter().map(|route| route.scheme).collect::<Vec<_>>(),
+            ["http", "socks4", "socks5h", "http", "socks4a", "http"]);
+        assert!(routes.iter().all(|route| route.proxy().is_ok()));
+        let mut pool = State { routes: routes.clone(), ..Default::default() };
+        assert_eq!(pool.take(), routes[..4]);
+        pool.blocked.insert(routes[0], Instant::now() + PROXY_RETRY);
+        assert_eq!(pool.take(), routes[1..5]);
     }
 }

@@ -10,7 +10,7 @@ chrono = "0.4"
 chrono-tz = "0.10"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls","multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls","multipart","socks"] }
 resvg = { version = "0.49", default-features = false, features = ["text","system-fonts"] }
 ring = "0.17"
 serde_json = { version = "1", features = ["preserve_order"] }

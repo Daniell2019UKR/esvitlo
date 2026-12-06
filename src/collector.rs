@@ -149,11 +149,11 @@ impl Collector {
             return Err("operator cooldown active".into());
         }
         if let Some(pool) = &self.primary_pool {
-            for (address, client) in pool.routes().await {
+            for (route, client) in pool.routes().await {
                 if let Some(body) = self.try_official(url, "proxy-pool", &client).await? {
                     return Ok(body);
                 }
-                pool.cooldown(address).await;
+                pool.cooldown(route).await;
             }
         }
         for proxy in self.official_proxies.iter().map(Some).chain(std::iter::once(None)) {

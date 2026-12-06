@@ -17,6 +17,8 @@ curl -fsS http://127.0.0.1:3000/health
 
 Для офіційних сторінок ДТЕК порядок такий: основний пул, OpenVPN, PPTP, пряме з’єднання. Для основного пулу вкажіть `DTEK_PROXY_GATEWAY_URL`, шлях до ключа в контейнері `DTEK_PROXY_GATEWAY_KEY_FILE` і дозволені країни в `DTEK_PROXY_COUNTRIES` (наприклад, `UA,EU`). Для VPN використовуйте `DTEK_OPENVPN_PROXY_URL`, `DTEK_PROXY_URL` та відповідні `DTEK_OPENVPN_HEALTH_URL`, `DTEK_PROXY_HEALTH_URL`. Перевірка стану має повертати `{"healthy":true}`. Відповідь 403 або 429 призупиняє звернення до джерела на всіх маршрутах. Дзеркала й адресний пошук використовують власні HTTP-клієнти.
 
+Основний пул чергує HTTP CONNECT, SOCKS4/4a і SOCKS5. Для змішаного пулу приберіть параметр `type` з `PROXY_FEED_URL` на шлюзі. Записи індексу з типом `HTTPS` також використовують HTTP CONNECT.
+
 ## Telegram і Firebase
 
 Для профілю `notifications` потрібні `secrets/telegram-token`, JSON сервісного облікового запису у `secrets/firebase.json`, а також `ESVITLO_FCM_PROJECT_ID` і `ESVITLO_PUBLIC_BOT_USERNAME`. Файли секретів мають бути доступні лише користувачу контейнера. Для Firebase можна перевірити авторизацію змінною `ESVITLO_FCM_VALIDATE_ONLY=1`. У цьому режимі сервер завершується після перевірки запиту і Firebase не розсилає повідомлення.
