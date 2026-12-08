@@ -132,3 +132,11 @@
  :root:not(.concept) .toolbar{margin-top:14px}
  :root:not(.concept) .view-controls{margin-top:10px}
 }
+
+.group-change-dot{display:inline-block;width:.36em;height:.36em;margin-inline-start:.35em;border-radius:50%;vertical-align:.15em;background:currentColor}
+.timeline-rows{position:relative;display:flow-root}
+.day-chart .timeline-overlay{position:absolute;inset:0;align-items:stretch;pointer-events:none;background:none!important;z-index:4}
+.timeline-overlay>.timeline-track{grid-column:2;position:relative}
+:root[data-schedule-view="intervals"] .day-chart .timeline-overlay{display:none}
+.timeline-overlay .now{top:0;bottom:0}
+@media(max-width:900px){.day-chart .timeline-overlay{border:0;padding:0}.timeline-overlay>.timeline-track{grid-column:1/-1}}

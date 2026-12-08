@@ -257,12 +257,15 @@ function renderDay(date, today, now){
  const axis=document.createElement('div');axis.className='row axis-row';
  axis.innerHTML='<span class="axis-label">Група</span><div class="hours">'+Array.from({length:25},(_,i)=>`<span>${String(i).padStart(2,'0')}</span>`).join('')+`</div><span class="axis-label total">${today?'Залишилось без світла':'Всього без світла'}</span>`;
  chart.append(axis);
+ const rows=document.createElement('div');rows.className='timeline-rows';chart.append(rows);
  for(const g of sortGroups(Object.keys(current.groups))){
   if(filter==='favorites'?!favorites.includes(g):filter&&g!==filter)continue;
   const slots=current.groups[g];
   const old=previous?.groups[g];const changed=old&&slots.some((v,i)=>v!==old[i]);
   const row=document.createElement('div');row.className='row';
-  const title=document.createElement('span');title.className='group'+(changed?' changed-text':'');title.textContent=g+(changed?' •':'');row.append(title);
+  const title=document.createElement('span');title.className='group'+(changed?' changed-text':'');title.textContent=g;
+  if(changed){const dot=document.createElement('span');dot.className='group-change-dot';dot.setAttribute('role','img');dot.setAttribute('aria-label','Графік змінено');title.append(dot);}
+  row.append(title);
   const track=document.createElement('div');track.className='track';
   slots.forEach((v,i)=>{
    const cell=document.createElement('div');
@@ -278,7 +281,6 @@ function renderDay(date, today, now){
    outline.style.left=`${start/48*100}%`;outline.style.width=`${(end-start)/48*100}%`;
    outline.setAttribute('aria-hidden','true');track.append(outline);
   }
-  if(today){const line=document.createElement('div');line.className='now';line.style.left=`${slot/48*100}%`;track.append(line);}
   row.append(track);
   const total=document.createElement('span');total.className='total';
   const remaining=slots.filter((_,i)=>i+1>slot);
@@ -307,7 +309,13 @@ function renderDay(date, today, now){
    });
    update();row.append(toggle);
   }
-  chart.append(row);
+  rows.append(row);
+ }
+ if(today&&rows.childElementCount){
+  const overlay=document.createElement('div');overlay.className='row timeline-overlay';overlay.setAttribute('aria-hidden','true');
+  const track=document.createElement('div');track.className='timeline-track';
+  const line=document.createElement('div');line.className='now';line.style.left=`${slot/48*100}%`;
+  track.append(line);overlay.append(track);rows.append(overlay);
  }
  return section;
 }

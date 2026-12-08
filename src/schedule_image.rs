@@ -107,14 +107,20 @@ fn svg(photo: &Value) -> Option<(String, u32)> {
         }
         y += 28;
     }
+    let chart_top = y;
+    let current = photo["currentSlot"].as_u64().filter(|slot| *slot < 48).map(|slot| slot as usize);
     for (index, (name, data)) in rows.into_iter().enumerate() {
-        let current = photo["currentSlot"].as_u64().filter(|slot| *slot < 48).map(|slot| slot as usize);
         let value = |i: usize| data[i].as_bool();
         let old = &photo["previousDay"]["groups"][name];
         let changed = |i: usize| old.is_array() && old[i].as_bool() != value(i);
         if timeline {
             let mut change_start = 0;
-            bold(&mut body, MARGIN, y + 28, 23, if (0..48).any(changed) { GREEN } else { TEXT }, name);
+            let group_changed = (0..48).any(changed);
+            bold(&mut body, MARGIN, y + 28, 23, if group_changed { GREEN } else { TEXT }, name);
+            if group_changed {
+                let cy = y + 20;
+                let _ = write!(body, r#"<circle cx="102" cy="{cy}" r="4" fill="{GREEN}"/>"#);
+            }
             for slot in 0..48 {
                 let x = 125 + slot as u32 * 18;
                 let style = format!(r#"fill="{}"{}"#, color(value(slot)),
@@ -131,7 +137,6 @@ fn svg(photo: &Value) -> Option<(String, u32)> {
                 }
                 change_start = end;
             }
-            if let Some(slot) = current { fill(&mut body, 125 + slot as u32 * 18, y - 2, 2, 44, GREEN); }
             y += 49;
         } else {
             let right = two_columns && index % 2 == 1;
@@ -171,6 +176,9 @@ fn svg(photo: &Value) -> Option<(String, u32)> {
             if right { y = y.max(left_end); }
         }
     }
+    if timeline && let Some(slot) = current {
+        fill(&mut body, 125 + slot as u32 * 18, chart_top, 2, y - chart_top - 9, GREEN);
+    }
     y += 15;
     for (x, color, label) in [(36, OFF, "Світла немає"), (210, ON, "Світло є"), (350, UNKNOWN, "Немає даних")] {
         fill(&mut body, x, y, 18, 18, color);
@@ -186,6 +194,23 @@ fn svg(photo: &Value) -> Option<(String, u32)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn timeline_has_one_continuous_line_and_marks_only_the_changed_group() {
+        let slots = vec![json!(true); 48];
+        let mut old = slots.clone();
+        old[2] = json!(false);
+        let mut photo = json!({
+            "view":"scale","currentSlot":12,"groups":[],
+            "day":{"date":"2026-12-08","groups":{"1.1":slots,"2.2":slots}},
+            "previousDay":{"groups":{"1.1":old,"2.2":slots}},
+        });
+        let (drawing, _) = svg(&photo).unwrap();
+        assert!(drawing.contains(r##"<rect x="341" y="210" width="2" height="89" fill="#53e78d"/>"##));
+        assert_eq!(drawing.matches("<circle ").count(), 1);
+        photo["currentSlot"] = Value::Null;
+        assert!(!svg(&photo).unwrap().0.contains(r#"<rect x="341" y="210" width="2" height="89""#));
+    }
 
     #[test]
     fn renders_both_schedule_formats_as_png() {

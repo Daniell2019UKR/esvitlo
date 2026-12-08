@@ -1,5 +1,5 @@
-const cacheName='esvitlo-shell-v23';
-const shell=['/','/app.js?v=compact-layout','/app.js?v=queue-control','/style.css?v=compact-layout','/concept.css?v=9','/dates.js?v=duration',
+const cacheName='esvitlo-shell-v25';
+const shell=['/','/app.js?v=timeline-2','/style.css?v=timeline-2','/concept.css?v=9','/dates.js?v=duration',
  '/regions.js?v=regional','/brand/logo.svg','/brand/favicon.svg','/manifest.webmanifest',
  '/brand/app-192.png','/brand/app-512.png'];
 const assets=new Set(shell.slice(1));
