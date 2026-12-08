@@ -162,7 +162,7 @@ impl Bot {
             if !shared && incoming["chat"]["type"] != "private" { continue; }
             let mut sub = next["subscriptions"][chat.to_string()].clone();
             if sub.is_null() { sub = json!({"region":"o","enabled":false,"groups":null,"mode":"sound","view":"cards"}); }
-            let verb = text.split_whitespace().next().unwrap_or_default().split('@').next().unwrap_or_default();
+            let Some((verb, _)) = addressed_command(text, &username) else { continue };
             if shared {
                 if matches!(verb, "/schedule" | "/start") && !callback.is_object() {
                     let now = Utc::now().timestamp();
@@ -423,10 +423,14 @@ fn menu(buttons: Vec<(&str, String)>, width: usize) -> Value {
     }).collect::<Vec<_>>()})
 }
 
-async fn command(app: &App, username: &str, text: &str, sub: &mut Value) -> Option<(String, Value)> {
+fn addressed_command<'a>(text: &'a str, username: &str) -> Option<(&'a str, &'a str)> {
     let (command, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let (command, target) = command.split_once('@').unwrap_or((command, username));
-    if !target.eq_ignore_ascii_case(username) { return None; }
+    target.eq_ignore_ascii_case(username).then_some((command, arg))
+}
+
+async fn command(app: &App, username: &str, text: &str, sub: &mut Value) -> Option<(String, Value)> {
+    let (command, arg) = addressed_command(text, username)?;
     let region = sub["region"].as_str().unwrap_or("o").to_owned();
     let valid_region = |code: &str| app.catalog["regions"].as_array().is_some_and(|entries| entries.iter().any(|entry| entry["code"] == code));
     let region_menu = || menu(app.catalog["regions"].as_array().into_iter().flatten().filter_map(|entry| {
@@ -672,6 +676,16 @@ fn due(snapshot: &Value, group: &str, lead: i64, now: DateTime<Utc>, restored: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_schedule_commands_respect_the_bot_mention() {
+        for verb in ["/start", "/schedule"] {
+            assert_eq!(addressed_command(&format!("{verb}@OtherBot"), "TestBot"), None);
+            assert_eq!(addressed_command(&format!("{verb}@"), "TestBot"), None);
+            assert_eq!(addressed_command(&format!("{verb}@testbot arg"), "TestBot"), Some((verb, "arg")));
+            assert_eq!(addressed_command(verb, "TestBot"), Some((verb, "")));
+        }
+    }
 
     #[test]
     fn automatic_captions_have_date_groups_and_site() {
