@@ -63,11 +63,12 @@ impl Bot {
         Ok(body.get("result").cloned().unwrap_or_default())
     }
 
-    async fn deliver(&self, event: &Value) -> Result<(), Error> {
+    async fn deliver(&self, event: &Value) -> Result<(&'static str, Option<i64>), Error> {
         let mut payload = event["payload"].clone();
         if event["method"] == "answerCallbackQuery" {
             payload.as_object_mut().ok_or("invalid callback payload")?.remove("chat_id");
             self.api("answerCallbackQuery", payload).await?;
+            return Ok(("answerCallbackQuery", None));
         } else if event["method"] == "sendPhoto" {
             let photo = event["photo"].clone();
             let png = tokio::task::spawn_blocking(move || schedule_image::render(&photo)).await?;
@@ -82,7 +83,13 @@ impl Bot {
                 } else { form };
                 let response = self.client.post(format!("{}/sendPhoto", self.endpoint)).multipart(form)
                     .send().await.map_err(|error| error.without_url())?;
-                if response.status().is_success() { return Ok(()); }
+                if response.status().is_success() {
+                    // A missing response ID should not retry a photo Telegram already accepted.
+                    let message_id = response.bytes().await.ok()
+                        .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+                        .and_then(|body| body["result"]["message_id"].as_i64());
+                    return Ok(("sendPhoto", message_id));
+                }
                 // Telegram photo size limits or an unavailable font can degrade to text.
                 if response.status() != reqwest::StatusCode::BAD_REQUEST {
                     return Err(format!("Telegram HTTP {}", response.status()).into());
@@ -92,11 +99,9 @@ impl Bot {
                 let details = payload["text"].as_str().unwrap_or_default();
                 payload["text"] = json!(format!("{caption}\n\n{details}").chars().take(4000).collect::<String>());
             }
-            self.api("sendMessage", payload).await?;
-        } else {
-            self.api("sendMessage", payload).await?;
         }
-        Ok(())
+        let result = self.api("sendMessage", payload).await?;
+        Ok(("sendMessage", result["message_id"].as_i64()))
     }
 
     fn allowed(&self, id: i64) -> bool {
@@ -117,7 +122,7 @@ impl Bot {
             match self.tick(&app, &path, &mut state, &mut snapshots).await {
                 Ok(()) => {}
                 Err(error) => {
-                    eprintln!("test Telegram: {error}");
+                    eprintln!("Telegram tick failed: {error}");
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
             }
@@ -135,13 +140,24 @@ impl Bot {
         if let Some(event) = state["queue"].as_array().and_then(|queue| queue.first()).cloned() {
             let mut next = state.clone();
             next["queue"].as_array_mut().unwrap().remove(0);
-            if event["payload"]["chat_id"].as_i64().is_some_and(|chat| self.allowed(chat)) {
-                if let Err(error) = self.deliver(&event).await {
-                    let message = error.to_string();
-                    if !message.starts_with("Telegram HTTP 400") && !message.starts_with("Telegram HTTP 403") {
-                        return Err(error);
+            if let Some(chat) = event["payload"]["chat_id"].as_i64().filter(|chat| self.allowed(*chat)) {
+                match self.deliver(&event).await {
+                    Ok((method, message_id)) if event["schedule_log"].is_object() => {
+                        println!("Telegram {}", json!({
+                            "event":"delivered","chat_id":chat,"method":method,"message_id":message_id,
+                            "schedule":event["schedule_log"]
+                        }));
                     }
-                    eprintln!("test Telegram discarded an undeliverable queued response");
+                    Ok(_) => {}
+                    Err(error) => {
+                        let message = error.to_string();
+                        let drop = message.starts_with("Telegram HTTP 400") || message.starts_with("Telegram HTTP 403");
+                        eprintln!("Telegram {}", json!({
+                            "event":if drop { "dropped" } else { "retry" },
+                            "chat_id":chat,"method":event["method"],"schedule":event["schedule_log"],"error":message
+                        }));
+                        if !drop { return Err(error); }
+                    }
                 }
             }
             return commit(path, state, next).await;
@@ -169,7 +185,11 @@ impl Bot {
                     if sub["lastGroupRequestAt"].as_i64().is_some_and(|at| now.saturating_sub(at) < 30) { continue; }
                     sub["lastGroupRequestAt"] = json!(now);
                     if sub["groups"].is_array() {
-                        self.queue_current_schedule(app, &mut next, chat, &sub).await;
+                        println!("Telegram {}", json!({
+                            "event":"group_schedule_request","chat_id":chat,"update_id":id,
+                            "user_id":incoming["from"]["id"],"sender_chat_id":incoming["sender_chat"]["id"],"command":verb
+                        }));
+                        self.queue_current_schedule(app, &mut next, chat, &sub, id).await;
                     } else {
                         enqueue(&mut next, chat, "Адміністраторе, обери регіон через /region і чергу через /group.".into(), Value::Null, false);
                     }
@@ -217,7 +237,14 @@ impl Bot {
                     enqueue(&mut next, chat, message, keys, false);
                 }
                 if complete && (matches!(verb, "/schedule" | "/start") || finished_setup || changed_selection) {
-                    self.queue_current_schedule(app, &mut next, chat, &sub).await;
+                    if shared {
+                        let actor = if callback.is_object() { &callback["from"] } else { &incoming["from"] };
+                        println!("Telegram {}", json!({
+                            "event":"group_schedule_request","chat_id":chat,"update_id":id,
+                            "user_id":actor["id"],"sender_chat_id":incoming["sender_chat"]["id"],"command":"settings"
+                        }));
+                    }
+                    self.queue_current_schedule(app, &mut next, chat, &sub, id).await;
                 }
             }
             next["subscriptions"][chat.to_string()] = sub;
@@ -304,7 +331,8 @@ impl Bot {
         Ok(())
     }
 
-    async fn queue_current_schedule(&self, app: &App, state: &mut Value, chat: i64, sub: &Value) {
+    async fn queue_current_schedule(&self, app: &App, state: &mut Value, chat: i64, sub: &Value, update_id: i64) {
+        let start = state["queue"].as_array().unwrap().len();
         let snapshot = app.snapshot(sub["region"].as_str().unwrap_or("o")).await.unwrap_or_default();
         let days = snapshot["current"]["days"].as_array().into_iter().flatten();
         let mut queued = false;
@@ -312,7 +340,14 @@ impl Bot {
             let previous = snapshot["previous"]["days"].as_array().into_iter().flatten().find(|candidate| candidate["date"] == day["date"]);
             queued |= queue_photo(state, chat, app, sub, &snapshot, day, previous, false, None);
         }
-        if !queued { enqueue(state, chat, schedule(&snapshot, sub), Value::Null, false); }
+        if !queued {
+            enqueue(state, chat, schedule(&snapshot, sub), Value::Null, false);
+            state["queue"].as_array_mut().unwrap().last_mut().unwrap()["schedule_log"] =
+                json!({"reason":"request","region":sub["region"].as_str().unwrap_or("o")});
+        }
+        for event in &mut state["queue"].as_array_mut().unwrap()[start..] {
+            event["schedule_log"]["update_id"] = json!(update_id);
+        }
     }
 }
 
@@ -367,14 +402,19 @@ fn queue_photo(state: &mut Value, chat: i64, app: &App, sub: &Value, snapshot: &
         .and_then(|entry| entry["name"].as_str()).unwrap_or(region);
     let text = schedule(&json!({"current":{"days":[day]},"emergency":snapshot["emergency"]}), sub);
     let caption = update.map(|(kind, changed)| schedule_caption(kind, name, date, changed));
+    let schedule_log = json!({
+        "reason":update.map_or("request", |(kind, _)| kind),"region":region,"date":date,
+        "changed_groups":update.map(|(_, groups)| groups)
+    });
     if sub["view"] == "text" {
         let text = if let Some(caption) = caption { format!("{caption}\n\n{text}") } else { text };
         enqueue(state, chat, text, Value::Null, silent);
+        state["queue"].as_array_mut().unwrap().last_mut().unwrap()["schedule_log"] = schedule_log;
         return true;
     }
     let payload = json!({"chat_id":chat,"text":text.chars().take(4000).collect::<String>(),"disable_notification":silent});
     state["queue"].as_array_mut().unwrap().push(json!({
-        "method":"sendPhoto","payload":payload,"caption":caption,"photo":{
+        "method":"sendPhoto","payload":payload,"caption":caption,"schedule_log":schedule_log,"photo":{
             "day":day,"previousDay":previous,"groups":selected,"view":sub["view"],
             "regionName":name,"emergency":snapshot["emergency"],"currentSlot":current_slot,"dayTitle":day_title
         }
@@ -722,6 +762,15 @@ mod tests {
             snapshots: None,
             web: None,
         };
+        let mut state = json!({"queue":[]});
+        let day = json!({"date":"2026-12-06","groups":{"2.1":[true,false]}});
+        for view in ["cards", "text"] {
+            let selection = json!({"groups":["2.1"],"region":"o","view":view});
+            assert!(queue_photo(&mut state, -100, &app, &selection, &Value::Null, &day, None, false,
+                Some(("schedule", &["2.1".into()]))));
+            assert_eq!(state["queue"].as_array().unwrap().last().unwrap()["schedule_log"],
+                json!({"reason":"schedule","region":"o","date":"2026-12-06","changed_groups":["2.1"]}));
+        }
         let mut sub = json!({"groups":null,"region":"o"});
         assert!(command(&app, "TestBot", "/group@OtherBot 2.1", &mut sub).await.is_none());
         command(&app, "TestBot", "/group@TestBot 2.1", &mut sub).await.unwrap();
