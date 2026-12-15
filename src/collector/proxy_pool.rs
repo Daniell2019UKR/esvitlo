@@ -182,8 +182,8 @@ mod tests {
             ["http", "socks4", "socks5h", "http", "socks4a", "http"]);
         assert!(routes.iter().all(|route| route.proxy().is_ok()));
         let mut pool = State { routes: routes.clone(), ..Default::default() };
-        assert_eq!(pool.take(), routes[..4]);
+        assert_eq!(pool.take(), routes[..MAX_ATTEMPTS]);
         pool.blocked.insert(routes[0], Instant::now() + PROXY_RETRY);
-        assert_eq!(pool.take(), routes[1..5]);
+        assert_eq!(pool.take(), routes[1..1 + MAX_ATTEMPTS]);
     }
 }
