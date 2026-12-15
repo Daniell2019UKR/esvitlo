@@ -124,6 +124,27 @@ pub fn classify(message: String) -> Value {
     json!({"active":true,"kind":kind,"message":message,"areas":areas})
 }
 
+pub fn only_narrows_districts(before: &str, after: &str) -> bool {
+    let district_sentence = pattern!(r"(?i)\bчерез аварію в мережі знеструмлен(?:о|і|ий|а)\s+частково\s+([\p{L}’'ʼ-]+(?:(?:,\s*|\s+(?:та|і|й)\s+)[\p{L}’'ʼ-]+)*)\s+район(?:и)?\.");
+    let Some(old) = district_sentence.captures(before) else { return false; };
+    let Some(new) = district_sentence.captures(after) else { return false; };
+    let old_sentence = old.get(0).unwrap();
+    let new_sentence = new.get(0).unwrap();
+    if before[..old_sentence.start()] != after[..new_sentence.start()]
+        || before[old_sentence.end()..] != after[new_sentence.end()..]
+    {
+        return false;
+    }
+    let districts = |list: &str| {
+        let lower = list.to_lowercase();
+        pattern!(r",\s*|\s+(?:та|і|й)\s+").split(&lower)
+            .map(str::to_owned).collect::<std::collections::BTreeSet<_>>()
+    };
+    let old = districts(&old[1]);
+    let new = districts(&new[1]);
+    new.len() < old.len() && new.is_subset(&old)
+}
+
 fn signature(notice: &Value) -> Value {
     match notice["active"].as_bool() {
         Some(true) => {

@@ -210,7 +210,11 @@ pub fn push_events(before: &Value, after: &Value, region: &str, dates: &[String;
         && (active == Some(true) || active == Some(false) && previously_active == Some(true))
     {
         let message = normalized(&notice["message"]);
-        if active != previously_active || notice["kind"] != old_notice["kind"] || message != normalized(&old_notice["message"]) {
+        let old_message = normalized(&old_notice["message"]);
+        let same_kind = notice["kind"] == old_notice["kind"];
+        let only_narrows_districts = active == Some(true) && active == previously_active && same_kind
+            && crate::emergency::only_narrows_districts(&old_message, &message);
+        if !only_narrows_districts && (active != previously_active || !same_kind || message != old_message) {
             let (kind, body) = if active == Some(true) {
                 let kind = match notice["kind"].as_str() {
                     Some("unplanned") => "unplanned",
@@ -257,6 +261,22 @@ pub fn push_events(before: &Value, after: &Value, region: &str, dates: &[String;
 mod tests {
     use serde_json::json;
     use super::*;
+
+    #[test]
+    fn does_not_repeat_a_notice_when_only_the_affected_districts_shrink() {
+        let dates = ["2026-12-15".into(), "2026-12-16".into()];
+        let notice = |districts: &str, end: &str| json!({"emergency":{"active":true,"kind":"unplanned",
+            "message": format!("Через аварію в мережі знеструмлен{districts}. Тут графіки не діють. Ремонт до {end}.")
+        }});
+        let wide = notice("і частково Білгород-Дністровський та Ізмаїльський райони", "18:00");
+        let narrow = notice("о частково Ізмаїльський район", "18:00");
+        assert!(push_events(&wide, &narrow, "o", &dates).is_empty());
+        assert_eq!(push_events(&narrow, &wide, "o", &dates).len(), 1);
+        let changed_time = notice("о частково Ізмаїльський район", "19:00");
+        assert_eq!(push_events(&wide, &changed_time, "o", &dates).len(), 1);
+        let different_district = notice("о частково Подільський район", "18:00");
+        assert_eq!(push_events(&wide, &different_district, "o", &dates).len(), 1);
+    }
 
     #[test]
     fn previews_only_confirmed_notices_and_current_schedule_differences() {
