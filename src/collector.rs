@@ -172,7 +172,9 @@ impl Collector {
         let response = match client.get(url).send().await {
             Ok(response) => response,
             Err(error) => {
-                eprintln!("official source {url}: {route} transport failed (timeout={})", error.is_timeout());
+                let phase = if error.is_connect() && route != "direct" { "proxy-connect" }
+                    else if error.is_connect() { "direct-connect" } else { "transport" };
+                eprintln!("official source {url}: route={route} phase={phase} timeout={} action=next-route", error.is_timeout());
                 return Ok(None);
             }
         };
@@ -180,7 +182,10 @@ impl Collector {
         let retry = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|header| header.to_str().ok());
         println!("official source {url}: route={route} HTTP {}", status.as_u16());
         if pauses_routes(status.as_u16(), retry.is_some()) {
-            self.official_pause.lock().await.insert(url, retry_until(Utc::now(), retry));
+            let now = Utc::now();
+            let until = retry_until(now, retry);
+            self.official_pause.lock().await.insert(url, until);
+            eprintln!("official source {url}: route={route} phase=origin-https HTTP {} action=use-mirror pause_s={}", status.as_u16(), (until - now).num_seconds());
             return Err(format!("operator paused after HTTP {status}").into());
         }
         if status.is_server_error() || status.is_redirection() { return Ok(None); }
@@ -669,4 +674,24 @@ mod tests {
         assert_eq!(source,COMMUNITY_SOURCE);
         assert!(feed("zhytomyr","Zhytomyroblenergo",&json!({}),COMMUNITY_SOURCE,now()).is_err());
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_proxy_connect_refusal_is_not_an_operator_http_response() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = reqwest::Proxy::https(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let stub = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 2048];
+        let len = stream.read(&mut request).unwrap();
+        assert!(request[..len].starts_with(b"CONNECT "));
+        stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").unwrap();
+    });
+    let error = collector_client().proxy(proxy).build().unwrap()
+        .get("https://operator.invalid/").send().await.unwrap_err();
+    stub.join().unwrap();
+    assert!(error.is_connect());
+    assert!(error.status().is_none());
 }

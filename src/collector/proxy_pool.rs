@@ -4,7 +4,7 @@ use super::{Collector, Duration, Instant, PROXY_RETRY, collector_client};
 use tokio::sync::Mutex;
 
 const EU: &str = "AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE";
-const MAX_ATTEMPTS: usize = 4;
+const MAX_ATTEMPTS: usize = 2;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Route {

@@ -70,6 +70,42 @@ fn duration(half_hours: usize) -> String {
     }
 }
 
+fn wrap_notice(message: &str) -> Vec<String> {
+    const WIDTH_LIMIT: u32 = WIDTH - 2 * MARGIN - 52;
+    let width = |ch| match ch {
+        ' ' | 'і' | 'ї' | 'І' | 'I' | 'i' | 'l' | '.' | ',' | '!' | ':' | '\'' => 7,
+        'Ж' | 'Ш' | 'Щ' | 'М' | 'Ю' | 'Ф' | 'ж' | 'ш' | 'щ' | 'W' | 'M' | 'm' | 'w' => 19,
+        'А'..='Я' | 'A'..='Z' | 'Є' | 'Ї' => 15,
+        'а'..='я' | 'a'..='z' | '0'..='9' | 'є' => 13,
+        _ => 19,
+    };
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    for word in message.split_whitespace() {
+        let word_width: u32 = word.chars().map(width).sum();
+        if used != 0 {
+            if used + width(' ') + word_width > WIDTH_LIMIT {
+                lines.push(std::mem::take(&mut line));
+                used = 0;
+            } else {
+                line.push(' ');
+                used += width(' ');
+            }
+        }
+        for ch in word.chars() {
+            if used + width(ch) > WIDTH_LIMIT {
+                lines.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            line.push(ch);
+            used += width(ch);
+        }
+    }
+    if !line.is_empty() { lines.push(line); }
+    lines
+}
+
 fn svg(photo: &Value) -> Option<(String, u32)> {
     let day = &photo["day"];
     let date = day["date"].as_str()?;
@@ -91,11 +127,20 @@ fn svg(photo: &Value) -> Option<(String, u32)> {
     text(&mut body, MARGIN, 158, 22, MUTED, &format!("{day_title} · {}", date.split('-').rev().collect::<Vec<_>>().join(".")));
     let mut y = 182;
     if photo["emergency"]["active"] == true {
-        fill(&mut body, MARGIN, y, WIDTH - 2 * MARGIN, 67, "#571d28");
-        let status = if photo["emergency"]["stale"] == true { "Збережене попередження оператора" } else { "Діє попередження оператора" };
-        text(&mut body, MARGIN + 15, y + 25, 19, "#ffe2e5", status);
-        text(&mut body, MARGIN + 15, y + 51, 17, "#ffe2e5", "Плановий графік може не діяти.");
-        y += 89;
+        let emergency = &photo["emergency"];
+        let message = emergency["message"].as_str().filter(|message| !message.trim().is_empty())
+            .unwrap_or("Плановий графік може не діяти.");
+        let mut lines = wrap_notice(message);
+        if emergency["stale"] == true {
+            lines.insert(0, "Збережене попередження оператора".into());
+        }
+        let height = 24 + 27 * lines.len() as u32;
+        rect(&mut body, MARGIN, y, WIDTH - 2 * MARGIN, height,
+            r##"fill="#571d28" stroke="#ee5c69""##);
+        for (index, line) in lines.iter().enumerate() {
+            text(&mut body, MARGIN + 16, y + 29 + index as u32 * 27, 19, "#ffe2e5", line);
+        }
+        y += height + 22;
     }
     let timeline = photo["view"] == "scale" || photo["view"] == "chart" || rows.len() > 12;
     let two_columns = !timeline && rows.len() > 1;
@@ -210,6 +255,30 @@ mod tests {
         assert_eq!(drawing.matches("<circle ").count(), 1);
         photo["currentSlot"] = Value::Null;
         assert!(!svg(&photo).unwrap().0.contains(r#"<rect x="341" y="210" width="2" height="89""#));
+    }
+
+    #[test]
+    fn renders_the_operator_message_and_keeps_its_stale_label() {
+        let mut photo = json!({
+            "view":"intervals","dayTitle":"Завтра","regionName":"Одеса та область",
+            "day":{"date":"2026-12-16","groups":{"4.2":(0..48).map(|i| i >= 16).collect::<Vec<_>>() }},
+            "groups":["4.2"],
+            "emergency":{"active":true,"stale":true,"message":
+                "Шановні клієнти! Через аварію в мережі знеструмлено частину Ізмаїльського району. Дотримуйтеся вказівок оператора."}
+        });
+        let (with_notice, height) = svg(&photo).unwrap();
+        assert!(with_notice.contains("Шановні клієнти!"));
+        assert!(with_notice.contains("Ізмаїльського"));
+        assert!(with_notice.contains("району."));
+        assert!(with_notice.contains("Збережене попередження оператора"));
+        assert_eq!(wrap_notice(&"Ж".repeat(130)).len(), 3);
+        if let Some(dir) = std::env::var_os("ESVITLO_RENDER_CHECK_PATH") {
+            std::fs::write(std::path::Path::new(&dir).join("telegram-operator-notice.png"), render(&photo).unwrap()).unwrap();
+        }
+        photo["emergency"]["stale"] = json!(false);
+        let (fresh, fresh_height) = svg(&photo).unwrap();
+        assert!(!fresh.contains("Збережене попередження"));
+        assert_eq!(height - fresh_height, 27);
     }
 
     #[test]
