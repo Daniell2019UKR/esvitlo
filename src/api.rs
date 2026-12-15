@@ -109,7 +109,7 @@ pub fn schedules(snapshot: &Value, query: &Query, incoming: &HeaderMap, now: Dat
     if active.is_empty() {
         return no_store(StatusCode::SERVICE_UNAVAILABLE, json!({
             "error":"No saved schedule for today or tomorrow","region":snapshot["region"],
-            "source":snapshot["source"],"emergency":snapshot["emergency"],"nextRefreshAt":next_refresh,
+            "source":snapshot["source"],"emergency":crate::emergency::public_notice(&snapshot["emergency"]),"nextRefreshAt":next_refresh,
             "telegramEnabled":snapshot["telegramEnabled"],"telegramUsername":snapshot["telegramUsername"]
         }));
     }
@@ -132,7 +132,7 @@ pub fn schedules(snapshot: &Value, query: &Query, incoming: &HeaderMap, now: Dat
         "checkedAt":snapshot["checkedAt"],"lastSuccess":snapshot["lastSuccess"],"stale":stale,"error":snapshot["error"],
         "refreshIntervalSeconds":interval,"nextRefreshAt":next_refresh,
         "days":format_days(filtered_days, format),"retainedDates":retained,
-        "emergency":snapshot["emergency"],"source":snapshot["source"],"dataSource":snapshot["dataSource"],
+        "emergency":crate::emergency::public_notice(&snapshot["emergency"]),"source":snapshot["source"],"dataSource":snapshot["dataSource"],
         "telegramEnabled":snapshot["telegramEnabled"],"telegramUsername":snapshot["telegramUsername"]
     });
     if query.include.is_some() {

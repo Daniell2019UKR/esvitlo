@@ -197,8 +197,8 @@ impl Bot {
                     continue;
                 }
                 let allowed_command = if callback.is_object() {
-                    ["region:", "group:", "notify:", "view:"].iter().any(|prefix| verb.starts_with(prefix))
-                } else { matches!(verb, "/region" | "/group" | "/stop" | "/notifications" | "/view") };
+                    ["region:", "group:", "notify:", "view:", "district:"].iter().any(|prefix| verb.starts_with(prefix))
+                } else { matches!(verb, "/region" | "/group" | "/stop" | "/notifications" | "/view" | "/district") };
                 if !allowed_command { continue; }
                 let actor = if callback.is_object() { &callback["from"] } else { &incoming["from"] };
                 let mut allowed = false;
@@ -268,6 +268,14 @@ impl Bot {
                 for event in notifications::push_events(previous, latest, region, &dates) {
                     let mode = notification_mode(sub, event.kind);
                     if mode == "off" { continue; }
+                    if let Some(selected) = sub["noticeDistrict"].as_str() {
+                        let key = crate::emergency::district_key(selected);
+                        if !event.districts.is_empty() && !event.districts.iter()
+                            .any(|district| crate::emergency::district_key(district) == key)
+                        {
+                            continue;
+                        }
+                    }
                     let group = event.topic.strip_prefix(&format!("schedule-{region}-"));
                     if group.is_none_or(|group| sub["groups"].as_array().is_some_and(|groups| groups.is_empty() || groups.iter().any(|g| g == group))) {
                         if let Some(date) = &event.date {
@@ -448,13 +456,16 @@ fn notification_mode<'a>(sub: &'a Value, kind: &str) -> &'a str {
 }
 
 fn notification_menu(sub: &Value) -> Value {
-    json!({"inline_keyboard":EVENT_LABELS.iter().map(|(kind, label)| {
+    let mut rows = EVENT_LABELS.iter().map(|(kind, label)| {
         let (mode, next) = match notification_mode(sub, kind) {
             "off" => ("Вимкнено", "sound"), "silent" => ("Без звуку", "off"),
             _ => ("Зі звуком", "silent"),
         };
         [json!({"text":format!("{label} · {mode}"),"callback_data":format!("notify:{kind}:{next}")})]
-    }).collect::<Vec<_>>()})
+    }).collect::<Vec<_>>();
+    let district = sub["noticeDistrict"].as_str().unwrap_or("Усі райони");
+    rows.push([json!({"text":format!("Район · {district}"),"callback_data":"district:menu"})]);
+    json!({"inline_keyboard":rows})
 }
 
 fn menu(buttons: Vec<(&str, String)>, width: usize) -> Value {
@@ -497,6 +508,7 @@ async fn command(app: &App, username: &str, text: &str, sub: &mut Value) -> Opti
         if !valid_region(code) { ("Невідомий регіон.".into(), region_menu()) } else {
             if code != region {
                 sub["region"] = json!(code);
+                sub.as_object_mut()?.remove("noticeDistrict");
                 sub["groups"] = Value::Null;
                 sub["enabled"] = json!(false);
             }
@@ -507,7 +519,6 @@ async fn command(app: &App, username: &str, text: &str, sub: &mut Value) -> Opti
             (format!("{}{label} · оберіть чергу.", if setup { "Крок 2 з 4. " } else { "" }), group_menu(code, &groups(&snapshot, code)))
         }
     } else if let Some(name) = command.strip_prefix(&format!("group:{region}:"))
-        .or_else(|| command.strip_prefix(&format!("address:{region}:")))
         .or((command == "/group" && !arg.is_empty()).then_some(arg.trim()))
     {
         let selected = name.split([' ', ',']).filter(|s| !s.is_empty()).collect::<BTreeSet<_>>();
@@ -531,6 +542,19 @@ async fn command(app: &App, username: &str, text: &str, sub: &mut Value) -> Opti
             sub["setup"] = json!("notifications");
             setup_modes()
         } else { ("Вигляд збережено.".into(), Value::Null) }
+    } else if let Some(district) = command.strip_prefix("district:").filter(|choice| *choice != "menu")
+        .or((command == "/district" && !arg.trim().is_empty()).then_some(arg.trim()))
+    {
+        if district == "all" {
+            sub.as_object_mut()?.remove("noticeDistrict");
+        } else if district.chars().count() <= 60 && district.chars().all(|c| c.is_alphabetic() || " -’'ʼ".contains(c))
+            && district.chars().any(char::is_alphabetic)
+        {
+            sub["noticeDistrict"] = json!(district);
+        } else {
+            return Some(("Вкажіть назву району. Наприклад, /district Ізмаїльський.".into(), Value::Null));
+        }
+        ("Район сповіщень збережено.".into(), notification_menu(sub))
     } else if let Some(mode) = command.strip_prefix("notify:").or((command == "/notifications" && !arg.is_empty()).then_some(arg.trim())) {
         let (kind, mode) = mode.split_once(':').unwrap_or(("", mode));
         if !["sound", "silent", "off"].contains(&mode) { return None; }
@@ -571,23 +595,17 @@ async fn command(app: &App, username: &str, text: &str, sub: &mut Value) -> Opti
             "/notifications" => ("Сповіщення · натисніть, щоб змінити режим.".into(), notification_menu(sub)),
             "/schedule" if sub["groups"].is_array() => (schedule(&snapshot, sub), Value::Null),
             "/schedule" => ("Спочатку оберіть чергу.".into(), group_menu(&region, &available)),
-            "/address" => {
-                let parts = arg.split('|').map(str::trim).collect::<Vec<_>>();
-                let found = if let [city, street, house] = parts.as_slice()
-                    && parts.iter().all(|part| !part.is_empty() && part.encode_utf16().count() <= 100 && !part.chars().any(|c| c.is_ascii_control()))
-                {
-                    app.lookup_groups(&region, &json!({"city":city,"street":street,"house":house})).await.unwrap_or_default()
-                } else { Vec::new() };
-                let buttons = found.iter().filter(|name| available.contains(name)).map(|name| {
-                    (name.as_str(), format!("address:{region}:{name}"))
-                }).collect::<Vec<_>>();
-                if buttons.is_empty() {
-                    ("Чергу не визначено. /address Населений пункт | Вулиця | Будинок або /group.".into(), Value::Null)
-                } else { ("Оператор пропонує чергу. Підтвердьте вибір.".into(), menu(buttons, 4)) }
+            "/district" | "district:menu" => {
+                let message = snapshot["emergency"]["message"].as_str().unwrap_or_default();
+                let districts = crate::emergency::notice_districts(message);
+                let mut buttons = vec![("Усі райони", "district:all".into())];
+                buttons.extend(districts.iter().filter(|name| name.len() <= 55)
+                    .map(|name| (name.as_str(), format!("district:{name}"))));
+                ("Оберіть район для аварійних та екстрених сповіщень. Інший район можна вказати командою /district Назва.".into(), menu(buttons, 1))
             }
             "/reminder" | "/restore" | "/reminder_add" | "/reminder_remove" =>
                 (reminder_command(app, sub, command, arg).await, Value::Null),
-            _ => ("/region · /group · /schedule · /view · /address · /notifications · /reminder · /restore · /reminder_add · /reminder_remove · /stop".into(), Value::Null),
+            _ => ("/region · /group · /schedule · /view · /district · /notifications · /reminder · /restore · /reminder_add · /reminder_remove · /stop".into(), Value::Null),
         }
     };
     Some(response)

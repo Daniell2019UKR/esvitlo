@@ -145,6 +145,40 @@ pub fn only_narrows_districts(before: &str, after: &str) -> bool {
     new.len() < old.len() && new.is_subset(&old)
 }
 
+pub fn notice_districts(message: &str) -> Vec<String> {
+    let subject = pattern!(r"(?i)(?:знеструмлен\p{L}*\s+(?:частково\s+)?|(?:^|\s)[ув]\s+(?:частині\s+)?)(([\p{L}’'ʼ-]+)(?:(?:,\s*|\s+(?:та|і|й)\s+)[\p{L}’'ʼ-]+)*)\s+район(?:і|ах|у|ів|и)?\b");
+    let outage = pattern!(r"(?i)аварі\p{L}*|екстрен\p{L}*|знеструмлен\p{L}*|відновлен\p{L}*");
+    let mut districts = Vec::new();
+    for sentence in message.split(['.', '!', '?']).filter(|s| outage.is_match(s)) {
+        let areas = subject.captures_iter(sentence).collect::<Vec<_>>();
+        if areas.is_empty() { return Vec::new(); }
+        for area in areas {
+            for name in pattern!(r",\s*|\s+(?:та|і|й)\s+").split(&area[1]) {
+                if !districts.iter().any(|old: &String| district_key(old) == district_key(name)) {
+                    districts.push(name.to_owned());
+                }
+            }
+        }
+    }
+    districts
+}
+
+pub fn district_key(name: &str) -> String {
+    let lower = name.to_lowercase().replace(['’', 'ʼ'], "'");
+    let name = pattern!(r"\s+район(?:і|ах|у|ів|и)?$").replace(lower.trim(), "");
+    pattern!(r"(ський|ського|ському|ським|ськім|ській|ську|ська|ської|ські|ських|цький|цького|цькому|цьким|цька|цької)$")
+        .replace(&name, |m: &regex::Captures<'_>| m[0].chars().take(3).collect::<String>()).into_owned()
+}
+
+pub fn public_notice(notice: &Value) -> Value {
+    let mut public = notice.clone();
+    if let Some(text) = notice["message"].as_str() {
+        let districts = notice_districts(text);
+        if !districts.is_empty() { public["districts"] = json!(districts); }
+    }
+    public
+}
+
 fn signature(notice: &Value) -> Value {
     match notice["active"].as_bool() {
         Some(true) => {

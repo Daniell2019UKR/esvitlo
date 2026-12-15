@@ -11,6 +11,7 @@ pub struct Event {
     pub topic: String,
     pub body: String,
     pub date: Option<String>,
+    pub districts: Vec<String>,
 }
 
 pub struct Firebase {
@@ -191,6 +192,7 @@ fn event_payload(event: &Event, region: &str, title: &str) -> Value {
     if let Some(group) = event.topic.strip_prefix(&format!("schedule-{region}-")) {
         data["group"] = json!(group);
     }
+    if !event.districts.is_empty() { data["districts"] = json!(json!(event.districts).to_string()); }
     json!({"topic":event.topic,"data":data,"android":{"priority":"HIGH","ttl":"1800s"}})
 }
 
@@ -225,7 +227,8 @@ pub fn push_events(before: &Value, after: &Value, region: &str, dates: &[String;
             } else {
                 ("clearance", "Оператор зняв попередження про відключення.".into())
             };
-            events.push(Event { kind, topic: format!("notice-{region}"), body, date: None });
+            let districts = crate::emergency::notice_districts(if active == Some(true) { &body } else { &old_message });
+            events.push(Event { kind, topic: format!("notice-{region}"), body, date: None, districts });
         }
     }
     if !after["error"].is_null() { return events; }
@@ -251,6 +254,7 @@ pub fn push_events(before: &Value, after: &Value, region: &str, dates: &[String;
                 kind, topic: format!("schedule-{region}-{group}"),
                 body: format!("{verb} графік на {display_date} · черга {group}"),
                 date: Some(date.to_owned()),
+                districts: Vec::new(),
             });
         }
     }
@@ -271,6 +275,10 @@ mod tests {
         let wide = notice("і частково Білгород-Дністровський та Ізмаїльський райони", "18:00");
         let narrow = notice("о частково Ізмаїльський район", "18:00");
         assert!(push_events(&wide, &narrow, "o", &dates).is_empty());
+        let expansion = push_events(&narrow, &wide, "o", &dates);
+        assert_eq!(expansion[0].districts, ["Білгород-Дністровський", "Ізмаїльський"]);
+        assert_eq!(crate::emergency::district_key("Ізмаїльському районі"), crate::emergency::district_key("Ізмаїльський"));
+        assert!(crate::emergency::notice_districts("Діють екстрені відключення. Планові роботи в Подільському районі.").is_empty());
         assert_eq!(push_events(&narrow, &wide, "o", &dates).len(), 1);
         let changed_time = notice("о частково Ізмаїльський район", "19:00");
         assert_eq!(push_events(&wide, &changed_time, "o", &dates).len(), 1);
