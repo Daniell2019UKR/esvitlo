@@ -1,7 +1,7 @@
 name: esvitlo
 
 x-runtime: &runtime
-  image: esvitlo:3.0.0
+  image: esvitlo:3.1.3
   build: .
   restart: unless-stopped
   user: "${ESVITLO_UID:-65534}:${ESVITLO_GID:-65534}"
