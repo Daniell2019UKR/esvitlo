@@ -175,7 +175,7 @@ impl Collector {
         };
         let status = response.status();
         println!("official source {url}: route={route} HTTP {}", status.as_u16());
-        if status.is_server_error() || status.is_redirection() { return Ok(None); }
+        if status.as_u16() == 403 || status.is_server_error() || status.is_redirection() { return Ok(None); }
         match Self::response_bytes(response, 4 * MAX_BYTES).await {
             Ok(body) => Ok(Some(body)),
             Err(_) if status.is_success() => {
