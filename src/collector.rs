@@ -53,7 +53,6 @@ pub struct Collector {
     official: bool,
     notification_preview: bool,
     firebase: Option<Arc<notifications::Firebase>>,
-    official_pause: tokio::sync::Mutex<HashMap<&'static str, DateTime<Utc>>>,
     primary_pool: Option<proxy_pool::Pool>,
     official_proxies: Vec<OfficialProxy>,
     health_client: reqwest::Client,
@@ -87,7 +86,6 @@ impl Collector {
         }
         Ok(Self {
             client, data, official, notification_preview, firebase, snapshots, official_proxies, health_client,
-            official_pause: tokio::sync::Mutex::new(HashMap::new()),
             primary_pool: if official { proxy_pool::Pool::from_env()? } else { None },
             pulse_cache: tokio::sync::Mutex::new(None),
         })
@@ -144,10 +142,7 @@ impl Collector {
         Self::response_bytes(self.client.get(url).send().await?, MAX_BYTES).await
     }
 
-    async fn read_official(&self, url: &'static str, now: DateTime<Utc>) -> Result<Vec<u8>, Error> {
-        if self.official_pause.lock().await.get(url).is_some_and(|until| *until > now) {
-            return Err("operator cooldown active".into());
-        }
+    async fn read_official(&self, url: &'static str) -> Result<Vec<u8>, Error> {
         if let Some(pool) = &self.primary_pool {
             for (route, client) in pool.routes().await {
                 if let Some(body) = self.try_official(url, "proxy-pool", &client).await? {
@@ -179,15 +174,7 @@ impl Collector {
             }
         };
         let status = response.status();
-        let retry = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|header| header.to_str().ok());
         println!("official source {url}: route={route} HTTP {}", status.as_u16());
-        if pauses_routes(status.as_u16(), retry.is_some()) {
-            let now = Utc::now();
-            let until = retry_until(now, retry);
-            self.official_pause.lock().await.insert(url, until);
-            eprintln!("official source {url}: route={route} phase=origin-https HTTP {} action=use-mirror pause_s={}", status.as_u16(), (until - now).num_seconds());
-            return Err(format!("operator paused after HTTP {status}").into());
-        }
         if status.is_server_error() || status.is_redirection() { return Ok(None); }
         match Self::response_bytes(response, 4 * MAX_BYTES).await {
             Ok(body) => Ok(Some(body)),
@@ -271,7 +258,7 @@ impl Collector {
         let mut official = None;
         let mut notice = Value::Null;
         if let Some(url) = official_url {
-            match self.read_official(url, checked_at).await {
+            match self.read_official(url).await {
                 Ok(page) => {
                     if let Ok(html) = std::str::from_utf8(&page) {
                         notice = emergency::extract(html);
@@ -359,10 +346,6 @@ fn collector_client() -> reqwest::ClientBuilder {
         .user_agent(concat!("esvitlo-rust/",env!("CARGO_PKG_VERSION")))
 }
 
-fn pauses_routes(status: u16, retry_after: bool) -> bool {
-    matches!(status, 403 | 429) || (500..600).contains(&status) && retry_after
-}
-
 impl OfficialProxy {
     async fn ready(&self, client: &reqwest::Client) -> bool {
         let mut retry = self.retry_at.lock().await;
@@ -414,16 +397,6 @@ fn feed(region: &str, id: &str, payload: &Value, source: &'static str, now: Date
     Ok((days, payload["fact"]["update"].clone(), source))
 }
 
-fn retry_until(now: DateTime<Utc>, retry: Option<&str>) -> DateTime<Utc> {
-    let fallback = now + TimeDelta::minutes(5);
-    let indicated = retry.and_then(|value| {
-        value.parse::<i64>().ok().filter(|seconds| *seconds >= 0)
-            .and_then(TimeDelta::try_seconds).and_then(|delay| now.checked_add_signed(delay))
-            .or_else(|| DateTime::parse_from_rfc2822(value).ok().map(|date| date.to_utc()))
-    });
-    indicated.map_or(fallback, |until| until.max(fallback))
-}
-
 fn mirror_notice(payload: &Value, now: DateTime<Utc>) -> Value {
     let mirrored = payload["mirroredAt"].as_str().and_then(|text| DateTime::parse_from_rfc3339(text).ok());
     let fresh = mirrored.is_some_and(|at| (TimeDelta::zero()..TimeDelta::hours(2)).contains(&(now - at.to_utc())));
@@ -473,13 +446,6 @@ mod source_tests {
     use super::*;
 
     #[test]
-    fn rotates_routes_and_preserves_operator_cooldowns() {
-        assert!(pauses_routes(403, false) && pauses_routes(429, false));
-        assert!(pauses_routes(503, true));
-        assert!(!pauses_routes(502, false));
-    }
-
-    #[test]
     fn vinnytsia_keeps_partial_slots_unknown_and_rejects_other_groups() {
         let schedule = json!({
             "operator_id":"vinnytsiaoblenergo","group_code":"2.1","date":"2026-12-05","status":"applies",
@@ -499,8 +465,6 @@ mod source_tests {
         assert_eq!(mirror_notice(&data, now)["active"], true);
         data["mirroredAt"] = json!("2026-12-05T06:00:00Z");
         assert!(mirror_notice(&data, now).is_null());
-        assert_eq!(retry_until(now, Some("20")), now + TimeDelta::minutes(5));
-        assert_eq!(retry_until(now, Some("900")), now + TimeDelta::minutes(15));
     }
 }
 
