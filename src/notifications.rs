@@ -239,7 +239,7 @@ pub fn push_events(before: &Value, after: &Value, region: &str, dates: &[String;
             continue;
         }
         let old_day = before["current"]["days"].as_array().into_iter().flatten().find(|candidate| candidate["date"] == date);
-        if old_day.is_none() && (before["current"].is_null() || date != dates[1]) {
+        if old_day.is_none() && before["current"].is_null() && before["checkedAt"].is_null() {
             continue;
         }
         for (group, slots) in day["groups"].as_object().into_iter().flatten() {
@@ -284,6 +284,27 @@ mod tests {
         assert_eq!(push_events(&wide, &changed_time, "o", &dates).len(), 1);
         let different_district = notice("о частково Подільський район", "18:00");
         assert_eq!(push_events(&wide, &different_district, "o", &dates).len(), 1);
+    }
+
+    #[test]
+    fn announces_first_schedule_on_the_current_day_after_midnight() {
+        let dates = ["2026-12-26".into(), "2026-12-27".into()];
+        let before = json!({"checkedAt":"2026-12-25T22:10:00Z","error":"No schedule","current":{"days":[
+            {"date":"2026-12-25","groups":{"1.1":[true]}}
+        ]}});
+        let after = json!({"current":{"days":[{"date":dates[0],"groups":{"1.1":[false],"1.2":[true],"2.1":[null]}}]}});
+        let events = push_events(&before, &after, "o", &dates);
+        assert_eq!(events.iter().map(|event| (event.kind, event.topic.as_str())).collect::<Vec<_>>(),
+            [("publication", "schedule-o-1.1"), ("publication", "schedule-o-1.2")]);
+        assert_eq!(events[0].date.as_deref(), Some("2026-12-26"));
+        let payload = event_payload(&events[0], "o", "Odesa");
+        assert_eq!(payload["data"]["type"], "publication");
+        assert_eq!(payload["data"]["group"], "1.1");
+        assert!(push_events(&after, &after, "o", &dates).is_empty());
+        assert!(push_events(&Value::Null, &after, "o", &dates).is_empty());
+        assert_eq!(push_events(&json!({"checkedAt":"2026-12-25T22:10:00Z"}), &after, "o", &dates).len(), 2);
+        let retained = json!({"current":{"days":after["current"]["days"],"retainedDates":[dates[0]]}});
+        assert!(push_events(&before, &retained, "o", &dates).is_empty());
     }
 
     #[test]
