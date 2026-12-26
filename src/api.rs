@@ -62,6 +62,15 @@ fn list(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
+pub fn active_date(date: &Value, now: DateTime<Utc>) -> bool {
+    let today = now.with_timezone(&Kyiv).date_naive();
+    date.as_str().is_some_and(|value| value == today.to_string() || value == (today + TimeDelta::days(1)).to_string())
+}
+
+pub fn active_days(snapshot: &Value, now: DateTime<Utc>) -> impl Iterator<Item = &Value> {
+    list(&snapshot["current"]["days"]).iter().filter(move |day| active_date(&day["date"], now))
+}
+
 fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
     value.as_str()?.parse().ok()
 }
@@ -99,29 +108,17 @@ pub fn schedules(snapshot: &Value, query: &Query, incoming: &HeaderMap, now: Dat
         .map_or(true, |parsed| parsed.to_string() != date)) {
         return failure(StatusCode::BAD_REQUEST, "Invalid date; expected YYYY-MM-DD");
     }
-    let today = now.with_timezone(&Kyiv).date_naive();
-    let date_window = [today.to_string(), (today + TimeDelta::days(1)).to_string()];
     let current = &snapshot["current"];
-    let active = list(&current["days"]).iter()
-        .filter(|day| day["date"].as_str().is_some_and(|value| date_window.iter().any(|date| date == value)))
-        .collect::<Vec<_>>();
     let next_refresh = &snapshot["api"]["nextRefreshAt"];
-    if active.is_empty() {
-        return no_store(StatusCode::SERVICE_UNAVAILABLE, json!({
-            "error":"No saved schedule for today or tomorrow","region":snapshot["region"],
-            "source":snapshot["source"],"emergency":crate::emergency::public_notice(&snapshot["emergency"]),"nextRefreshAt":next_refresh,
-            "telegramEnabled":snapshot["telegramEnabled"],"telegramUsername":snapshot["telegramUsername"]
-        }));
-    }
-    let days = active.into_iter().filter(|day| date.is_none_or(|date| day["date"] == date)).collect::<Vec<_>>();
-    if days.is_empty() {
+    let days = active_days(snapshot, now).filter(|day| date.is_none_or(|date| day["date"] == date)).collect::<Vec<_>>();
+    if days.is_empty() && date.is_some() {
         return failure(StatusCode::NOT_FOUND, "Schedule for this date has not been published");
     }
     let retained = list(&current["retainedDates"]).iter()
         .filter(|date| days.iter().any(|day| &day["date"] == *date)).collect::<Vec<_>>();
     let interval = snapshot["api"]["refreshIntervalSeconds"].as_i64().unwrap_or(180);
     let stale_after = 300_000.max(interval.saturating_mul(2_500));
-    let stale = !snapshot["error"].is_null() && snapshot["error"] != "" ||
+    let stale = days.is_empty() || !snapshot["error"].is_null() && snapshot["error"] != "" ||
         timestamp(&snapshot["lastSuccess"]).is_none_or(|last| (now-last).num_milliseconds() > stale_after);
     let filtered_days = days.iter().map(|day| match group {
         Some(name) => json!({"date":day["date"],"groups":{name:day["groups"].get(name).cloned().unwrap_or_else(|| json!(vec![Value::Null;48]))}}),
@@ -145,6 +142,12 @@ pub fn schedules(snapshot: &Value, query: &Query, incoming: &HeaderMap, now: Dat
             (!groups.is_empty()).then(|| json!({"date":day["date"],"groups":groups}))
         }).collect();
         payload["previousDays"] = format_days(previous, format);
+    }
+    if days.is_empty() {
+        let mut response = no_store(StatusCode::OK, payload);
+        let seconds = timestamp(next_refresh).map_or(0, |next| ((next-now).num_milliseconds().max(0)+999)/1000);
+        put(response.headers_mut(), header::RETRY_AFTER, &seconds.to_string());
+        return response;
     }
     let body = payload.to_string();
     let etag = format!("\"{:x}\"", Sha256::digest(body.as_bytes()));
@@ -215,6 +218,28 @@ mod tests {
             "groups":["1.2","1.1"],"off":[["00:00","00:30"]],"unknown":[["01:00","24:00"]]
         }));
         assert_eq!(profile["schedules"][1]["unknown"],json!([["00:30","24:00"]]));
+    }
+
+    #[tokio::test]
+    async fn unpublished_schedule_after_kyiv_midnight_is_a_successful_empty_response() {
+        let now = "2026-12-25T22:01:00Z".parse().unwrap();
+        let snapshot = json!({"region":"o","current":{"days":[{"date":"2026-12-25","groups":{"1.1":[true]}}]},
+            "lastSuccess":"2026-12-25T21:59:00Z","emergency":{"active":true,"message":"test"},
+            "api":{"refreshIntervalSeconds":180,"nextRefreshAt":"2026-12-25T22:03:00Z"}});
+        let response = schedules(&snapshot, &Query::parse(Some("include=previous&group=1.1")).unwrap(), &HeaderMap::new(), now);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[header::RETRY_AFTER], "120");
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["days"], json!([]));
+        assert_eq!(body["previousDays"], json!([]));
+        assert_eq!(body["stale"], true);
+        assert_eq!(body["emergency"]["active"], true);
+        assert_eq!(schedules(&snapshot, &Query::parse(Some("date=2026-12-25")).unwrap(), &HeaderMap::new(), now).status(), StatusCode::NOT_FOUND);
+        assert_eq!(schedules(&json!({"region":"o"}), &Query::default(), &HeaderMap::new(), now).status(), StatusCode::OK);
+        let before = "2026-12-25T21:59:00Z".parse().unwrap();
+        assert_eq!(active_days(&snapshot, before).count(), 1);
+        assert_eq!(active_days(&snapshot, now).count(), 0);
     }
 
     #[test]

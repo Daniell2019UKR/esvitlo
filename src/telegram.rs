@@ -5,7 +5,7 @@ use chrono_tz::Europe::Kyiv;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{App, notifications, schedule_image};
+use crate::{App, api, notifications, schedule_image};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 const EVENT_LABELS: &[(&str, &str)] = &[
@@ -140,6 +140,9 @@ impl Bot {
         if let Some(event) = state["queue"].as_array().and_then(|queue| queue.first()).cloned() {
             let mut next = state.clone();
             next["queue"].as_array_mut().unwrap().remove(0);
+            if event["schedule_log"]["date"].is_string() && !api::active_date(&event["schedule_log"]["date"], Utc::now()) {
+                return commit(path, state, next).await;
+            }
             if let Some(chat) = event["payload"]["chat_id"].as_i64().filter(|chat| self.allowed(*chat)) {
                 match self.deliver(&event).await {
                     Ok((method, message_id)) if event["schedule_log"].is_object() => {
@@ -290,7 +293,7 @@ impl Bot {
                 for ((date, kind), changed) in schedule_changes {
                     let old = previous["current"]["days"].as_array().into_iter().flatten().find(|day| day["date"] == date);
                     if let Some(day) = latest["current"]["days"].as_array().into_iter().flatten().find(|day| day["date"] == date) {
-                        queue_photo(&mut next, chat, app, sub, latest, day, old, notification_mode(sub, kind) == "silent", Some((kind, &changed)));
+                        queue_photo(&mut next, chat, app, sub, latest, day, old, notification_mode(sub, kind) == "silent", Some((kind, &changed)), now);
                     }
                 }
             }
@@ -342,14 +345,15 @@ impl Bot {
     async fn queue_current_schedule(&self, app: &App, state: &mut Value, chat: i64, sub: &Value, update_id: i64) {
         let start = state["queue"].as_array().unwrap().len();
         let snapshot = app.snapshot(sub["region"].as_str().unwrap_or("o")).await.unwrap_or_default();
-        let days = snapshot["current"]["days"].as_array().into_iter().flatten();
+        let now = Utc::now();
+        let days = api::active_days(&snapshot, now);
         let mut queued = false;
         for day in days {
             let previous = snapshot["previous"]["days"].as_array().into_iter().flatten().find(|candidate| candidate["date"] == day["date"]);
-            queued |= queue_photo(state, chat, app, sub, &snapshot, day, previous, false, None);
+            queued |= queue_photo(state, chat, app, sub, &snapshot, day, previous, false, None, now);
         }
         if !queued {
-            enqueue(state, chat, schedule(&snapshot, sub), Value::Null, false);
+            enqueue(state, chat, schedule(&snapshot, sub, Utc::now()), Value::Null, false);
             state["queue"].as_array_mut().unwrap().last_mut().unwrap()["schedule_log"] =
                 json!({"reason":"request","region":sub["region"].as_str().unwrap_or("o")});
         }
@@ -394,13 +398,14 @@ fn enqueue(state: &mut Value, chat: i64, text: String, keys: Value, silent: bool
     state["queue"].as_array_mut().unwrap().push(json!({"method":"sendMessage","payload":payload}));
 }
 
-fn queue_photo(state: &mut Value, chat: i64, app: &App, sub: &Value, snapshot: &Value, day: &Value, previous: Option<&Value>, silent: bool, update: Option<(&str, &[String])>) -> bool {
+fn queue_photo(state: &mut Value, chat: i64, app: &App, sub: &Value, snapshot: &Value, day: &Value, previous: Option<&Value>, silent: bool, update: Option<(&str, &[String])>, now: DateTime<Utc>) -> bool {
     let Some(selected) = sub["groups"].as_array() else { return false };
     if !selected.is_empty() && !selected.iter().any(|group| group.as_str().is_some_and(|group| !day["groups"][group].is_null())) {
         return false;
     }
     let date = day["date"].as_str().unwrap_or_default();
-    let instant = Utc::now().with_timezone(&Kyiv);
+    if !api::active_date(&day["date"], now) { return false; }
+    let instant = now.with_timezone(&Kyiv);
     let current_slot = (date == instant.date_naive().to_string()).then(|| instant.hour() * 2 + instant.minute() / 30);
     let day_title = if current_slot.is_some() { "Сьогодні" }
         else if date == (instant.date_naive() + TimeDelta::days(1)).to_string() { "Завтра" }
@@ -408,7 +413,7 @@ fn queue_photo(state: &mut Value, chat: i64, app: &App, sub: &Value, snapshot: &
     let region = sub["region"].as_str().unwrap_or("o");
     let name = app.catalog["regions"].as_array().into_iter().flatten().find(|entry| entry["code"] == region)
         .and_then(|entry| entry["name"].as_str()).unwrap_or(region);
-    let text = schedule(&json!({"current":{"days":[day]},"emergency":snapshot["emergency"]}), sub);
+    let text = schedule(&json!({"current":{"days":[day]},"emergency":snapshot["emergency"]}), sub, now);
     let caption = update.map(|(kind, changed)| schedule_caption(kind, name, date, changed));
     let schedule_log = json!({
         "reason":update.map_or("request", |(kind, _)| kind),"region":region,"date":date,
@@ -593,7 +598,7 @@ async fn command(app: &App, username: &str, text: &str, sub: &mut Value) -> Opti
             }
             "/view" => ("Оберіть вигляд графіка.".into(), view_menu()),
             "/notifications" => ("Сповіщення · натисніть, щоб змінити режим.".into(), notification_menu(sub)),
-            "/schedule" if sub["groups"].is_array() => (schedule(&snapshot, sub), Value::Null),
+            "/schedule" if sub["groups"].is_array() => (schedule(&snapshot, sub, Utc::now()), Value::Null),
             "/schedule" => ("Спочатку оберіть чергу.".into(), group_menu(&region, &available)),
             "/district" | "district:menu" => {
                 let message = snapshot["emergency"]["message"].as_str().unwrap_or_default();
@@ -677,7 +682,7 @@ fn groups(snapshot: &Value, region: &str) -> Vec<String> {
     groups
 }
 
-fn schedule(snapshot: &Value, sub: &Value) -> String {
+fn schedule(snapshot: &Value, sub: &Value, now: DateTime<Utc>) -> String {
     let mut result = String::new();
     if snapshot["emergency"]["active"] == true {
         result.push_str(snapshot["emergency"]["message"].as_str().unwrap_or("Діє попередження оператора."));
@@ -685,7 +690,7 @@ fn schedule(snapshot: &Value, sub: &Value) -> String {
     }
     let selected = sub["groups"].as_array().into_iter().flatten().collect::<Vec<_>>();
     let mut has_days = false;
-    for day in snapshot["current"]["days"].as_array().into_iter().flatten() {
+    for day in api::active_days(snapshot, now) {
         has_days = true;
         result.push_str(&format!("\n{}\n", day["date"].as_str().unwrap_or("")));
         for (name, slots) in day["groups"].as_object().into_iter().flatten() {
@@ -705,7 +710,7 @@ fn schedule(snapshot: &Value, sub: &Value) -> String {
             result.push_str(&format!("{name}: {line}\n"));
         }
     }
-    if !has_days { result.push_str("Графік поки недоступний."); }
+    if !has_days { result.push_str("Графік на сьогодні та завтра ще не опубліковано."); }
     result
 }
 
@@ -757,16 +762,30 @@ mod tests {
     fn schedules_preserve_unknown_slots_and_skip_reminders_during_emergency() {
         let mut snapshot = json!({"current":{"days":[{"date":"2026-12-05","groups":{"1.1":[true,false,null],"2.1":[true,true,true]}}]}});
         let sub = json!({"groups":["1.1"],"view":"intervals"});
-        let text = schedule(&snapshot, &sub);
+        let now = "2026-12-04T22:25:00Z".parse().unwrap();
+        let text = schedule(&snapshot, &sub, now);
         assert!(text.contains("00:30–01:00, 01:00–01:30 ?"));
         assert!(!text.contains("2.1"));
         let mut chart = sub.clone();
         chart["view"] = json!("chart");
-        assert_eq!(schedule(&snapshot, &chart), text);
-        let now = "2026-12-04T22:25:00Z".parse().unwrap();
+        assert_eq!(schedule(&snapshot, &chart, now), text);
         assert_eq!(due(&snapshot, "1.1", 5, now, false).unwrap().1, "00:30");
         snapshot["emergency"]["active"] = json!(true);
         assert_eq!(due(&snapshot, "1.1", 5, now, false), None);
+    }
+
+    #[test]
+    fn schedule_excludes_yesterday_after_kyiv_midnight() {
+        let now = "2026-12-25T22:01:00Z".parse().unwrap();
+        let yesterday = json!({"date":"2026-12-25","groups":{"1.1":[false]}});
+        let tomorrow = json!({"date":"2026-12-27","groups":{"1.1":[false]}});
+        let sub = json!({"groups":["1.1"]});
+        let snapshot = json!({"current":{"days":[yesterday]}});
+        assert_eq!(schedule(&snapshot, &sub, now), "Графік на сьогодні та завтра ще не опубліковано.");
+        let snapshot = json!({"current":{"days":[yesterday,tomorrow]}});
+        let text = schedule(&snapshot, &sub, now);
+        assert!(!text.contains("2026-12-25"));
+        assert!(text.contains("2026-12-27"));
     }
 
     #[tokio::test]
@@ -782,10 +801,13 @@ mod tests {
         };
         let mut state = json!({"queue":[]});
         let day = json!({"date":"2026-12-06","groups":{"2.1":[true,false]}});
+        let now = "2026-12-06T10:00:00Z".parse().unwrap();
         for view in ["cards", "text"] {
             let selection = json!({"groups":["2.1"],"region":"o","view":view});
             assert!(queue_photo(&mut state, -100, &app, &selection, &Value::Null, &day, None, false,
-                Some(("schedule", &["2.1".into()]))));
+                Some(("schedule", &["2.1".into()])), now));
+            let tomorrow = now + TimeDelta::days(1);
+            assert!(!queue_photo(&mut state, -100, &app, &selection, &Value::Null, &day, None, false, None, tomorrow));
             assert_eq!(state["queue"].as_array().unwrap().last().unwrap()["schedule_log"],
                 json!({"reason":"schedule","region":"o","date":"2026-12-06","changed_groups":["2.1"]}));
         }
