@@ -542,6 +542,18 @@ fn revision(value: &Value) -> Option<NaiveDateTime> {
         .iter().find_map(|format| NaiveDateTime::parse_from_str(text,format).ok())
 }
 
+// DTEK can create an all-on tomorrow before publishing its real schedule.
+fn provisional_tomorrow(region: &str, day: &Value, update: &Value, now: DateTime<Utc>) -> bool {
+    let today = now.with_timezone(&Kyiv).date_naive();
+    if !emergency::DTEK.iter().any(|(code, _)| *code == region)
+        || day["date"] != (today + TimeDelta::days(1)).to_string() { return false; }
+    let Some(groups) = day["groups"].as_object() else { return false; };
+    let all_on = !groups.is_empty() && groups.values().all(|slots| slots.as_array()
+        .is_some_and(|slots| slots.len() == 48 && slots.iter().all(|value| *value == Value::Bool(true))));
+    // An all-on first publication needs an evening source revision, not just the clock reaching evening.
+    all_on && revision(update).is_none_or(|at| at.date() != today || at.time() < chrono::NaiveTime::from_hms_opt(20, 0, 0).unwrap())
+}
+
 fn apply(state: &mut Value, region: &str, days: Vec<Value>, update: Value, source: &str, now: DateTime<Utc>) -> bool {
     let old = &state["current"];
     let old_days = old["days"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -552,9 +564,10 @@ fn apply(state: &mut Value, region: &str, days: Vec<Value>, update: Value, sourc
     let mut merged = Vec::new();
     let mut accepted = false;
     for date in current_dates(now) {
-        let saved = old_days.iter().find(|day| day["date"] == date);
-        let candidate = days.iter().find(|day| day["date"] == date);
         let old_version = previous_versions.get(&date).unwrap_or(&old["sourceUpdatedAt"]);
+        let saved = old_days.iter().find(|day| day["date"] == date);
+        let candidate = days.iter().find(|day| day["date"] == date)
+            .filter(|day| saved.is_some() || !provisional_tomorrow(region, day, &update, now));
         let use_candidate = candidate.is_some_and(|candidate| {
             let Some(saved) = saved else { return true; };
             match (revision(old_version), revision(&update)) {
@@ -627,6 +640,34 @@ mod tests {
         assert!(apply(&mut unversioned,"o",vec![day(false)],Value::Null,COMMUNITY_SOURCE,now()));
         assert_eq!(unversioned["current"]["days"][0], day(false));
         assert_eq!(unversioned["previous"]["days"][0], day(true));
+    }
+
+    #[test]
+    fn dtek_tomorrow_requires_confirmed_publication() {
+        let today = json!({"date":"2026-12-04","groups":{"1.1":vec![true;48]}});
+        let green = json!({"date":"2026-12-05","groups":{"1.1":vec![true;48],"1.2":vec![true;48]}});
+        let mut outage = green.clone(); outage["groups"]["1.1"][16] = json!(false);
+        let mut state = json!({});
+        let morning: DateTime<Utc> = "2026-12-04T06:51:00Z".parse().unwrap();
+        let evening: DateTime<Utc> = "2026-12-04T19:08:00Z".parse().unwrap();
+        let early = json!("04.12.2026 08:47");
+        assert!(apply(&mut state,"o",vec![today.clone(),green.clone()],early.clone(),SOURCE,morning));
+        assert_eq!(state["current"]["days"],json!([today.clone()]));
+        assert!(apply(&mut state,"o",vec![today.clone(),green.clone()],early.clone(),SOURCE,evening));
+        assert_eq!(state["current"]["days"],json!([today.clone()]));
+        let before = state.clone();
+        assert!(apply(&mut state,"o",vec![today.clone(),outage.clone()],json!("04.12.2026 21:03"),SOURCE,evening));
+        assert_eq!(notifications::push_events(&before,&state,"o",&current_dates(evening))[0].kind,"publication");
+        assert!(apply(&mut state,"o",vec![today.clone(),green.clone()],json!("04.12.2026 21:10"),SOURCE,evening));
+        assert_eq!(state["current"]["days"],json!([today.clone(),green.clone()]));
+        let mut early_cancellation = json!({});
+        assert!(apply(&mut early_cancellation,"o",vec![today.clone(),outage],json!("04.12.2026 08:40"),SOURCE,morning));
+        assert!(apply(&mut early_cancellation,"o",vec![today.clone(),green.clone()],early.clone(),SOURCE,morning));
+        assert!(apply(&mut early_cancellation,"o",vec![today.clone(),green.clone()],early, SOURCE,morning));
+        assert_eq!(early_cancellation["current"]["days"],json!([today.clone(),green.clone()]));
+        let mut green_state = json!({});
+        assert!(apply(&mut green_state,"o",vec![today.clone(),green.clone()],json!("04.12.2026 20:15"),SOURCE,evening));
+        assert_eq!(green_state["current"]["days"],json!([today,green]));
     }
 
     #[test]
