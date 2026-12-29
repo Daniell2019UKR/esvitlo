@@ -40,6 +40,7 @@ struct App {
 
 struct PublicWeb {
     bot: String,
+    trusted_proxy: Option<IpAddr>,
     schedule_limit: Mutex<RequestWindow>,
     address_limit: Mutex<RequestWindow>,
 }
@@ -100,7 +101,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !(5..=32).contains(&bot.len()) || !bot.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err("invalid public Telegram username");
         }
-        Ok(PublicWeb { bot, schedule_limit: Mutex::default(), address_limit: Mutex::default() })
+        let proxy = env::var("ESVITLO_TRUSTED_PROXY_IP").unwrap_or_default();
+        let trusted_proxy = (!proxy.trim().is_empty()).then(|| proxy.trim().parse::<IpAddr>())
+            .transpose().map_err(|_| "invalid ESVITLO_TRUSTED_PROXY_IP")?;
+        Ok(PublicWeb { bot, trusted_proxy, schedule_limit: Mutex::default(), address_limit: Mutex::default() })
     }).transpose()?;
     let state = Arc::new(App {
         catalog, data, now, cek, operators, address_requests: Semaphore::new(3),
@@ -165,6 +169,19 @@ fn router(state: Arc<App>, public: &Path) -> Router {
     }
 }
 
+fn client_ip(request: &Request, trusted_proxy: Option<IpAddr>) -> Option<IpAddr> {
+    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>()?.0.ip().to_canonical();
+    if trusted_proxy.map(|ip| ip.to_canonical()) == Some(peer) {
+        let mut forwarded = request.headers().get_all("x-dtek-client-ip").iter();
+        if let (Some(value), None) = (forwarded.next(), forwarded.next())
+            && let Some(ip) = value.to_str().ok().and_then(|value| value.parse::<IpAddr>().ok())
+        {
+            return Some(ip.to_canonical());
+        }
+    }
+    Some(peer)
+}
+
 async fn public_web(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let web = app.web.as_ref().unwrap();
     let path = request.uri().path();
@@ -176,10 +193,7 @@ async fn public_web(State(app): State<Arc<App>>, request: Request, next: Next) -
     let versioned = matches!(path, "/api/v1/regions" | "/api/v1/schedules");
     let clock = Utc::now().timestamp();
     if address && request.method() == Method::POST || versioned || path == "/api/schedule" {
-        let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-        let client = request.headers().get("x-dtek-client-ip").and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<IpAddr>().ok()).or(peer);
-        if let Some(client) = client {
+        if let Some(client) = client_ip(&request, web.trusted_proxy) {
             let (limit, per_client, total) = if address { (&web.address_limit, 10, 60) }
                 else { (&web.schedule_limit, 120, 2400) };
             let mut window = limit.lock().await;
@@ -205,6 +219,30 @@ async fn public_web(State(app): State<Arc<App>>, request: Request, next: Next) -
     let mut response = next.run(request).await;
     if no_cache { api::put(response.headers_mut(), header::CACHE_CONTROL, "no-cache"); }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_ip_requires_a_trusted_peer_and_one_valid_header() {
+        let peer: SocketAddr = "172.30.0.2:34567".parse().unwrap();
+        let trusted = Some(peer.ip());
+        let direct = Some("172.30.0.3".parse().unwrap());
+        let client = Some("192.0.2.5".parse().unwrap());
+        let mut request = Request::new(axum::body::Body::empty());
+        request.headers_mut().insert("x-dtek-client-ip", HeaderValue::from_static("::ffff:192.0.2.5"));
+        assert_eq!(client_ip(&request, trusted), None);
+        request.extensions_mut().insert(ConnectInfo(peer));
+        assert_eq!(client_ip(&request, None), trusted);
+        assert_eq!(client_ip(&request, direct), trusted);
+        assert_eq!(client_ip(&request, trusted), client);
+        request.headers_mut().append("x-dtek-client-ip", HeaderValue::from_static("192.0.2.6"));
+        assert_eq!(client_ip(&request, trusted), trusted);
+        request.headers_mut().insert("x-dtek-client-ip", HeaderValue::from_static("invalid"));
+        assert_eq!(client_ip(&request, trusted), trusted);
+    }
 }
 
 async fn regions(State(app): State<Arc<App>>) -> Response {

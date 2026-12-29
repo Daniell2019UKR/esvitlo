@@ -22,6 +22,7 @@ services:
       ESVITLO_ENABLE_CEK: "1"
       ESVITLO_ENABLE_OPERATOR_ADDRESSES: "1"
       ESVITLO_PUBLIC_BOT_USERNAME: "${ESVITLO_PUBLIC_BOT_USERNAME:-}"
+      ESVITLO_TRUSTED_PROXY_IP: "${ESVITLO_TRUSTED_PROXY_IP:-}"
     volumes:
       - "./data/snapshots:/snapshots:ro"
 
