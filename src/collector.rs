@@ -142,13 +142,14 @@ impl Collector {
         Self::response_bytes(self.client.get(url).send().await?, MAX_BYTES).await
     }
 
-    async fn read_official(&self, url: &'static str) -> Result<Vec<u8>, Error> {
+    async fn read_official(&self, url: &'static str, mut accept: impl FnMut(&[u8]) -> bool) -> Result<(), Error> {
         if let Some(pool) = &self.primary_pool {
             for (route, client) in pool.routes().await {
-                if let Some(body) = self.try_official(url, "proxy-pool", &client).await? {
-                    return Ok(body);
+                match self.try_official(url, "proxy-pool", &client).await? {
+                    Some(body) if accept(&body) => return Ok(()),
+                    Some(_) => eprintln!("official source {url}: route=proxy-pool no usable schedule action=next-route"),
+                    None => pool.cooldown(route).await,
                 }
-                pool.cooldown(route).await;
             }
         }
         for proxy in self.official_proxies.iter().map(Some).chain(std::iter::once(None)) {
@@ -157,8 +158,11 @@ impl Collector {
             }
             let client = proxy.map_or(&self.client, |proxy| &proxy.client);
             let route = proxy.map_or("direct", |proxy| proxy.name);
-            if let Some(body) = self.try_official(url, route, client).await? { return Ok(body); }
-            if let Some(proxy) = proxy { proxy.cooldown().await; }
+            match self.try_official(url, route, client).await? {
+                Some(body) if accept(&body) => return Ok(()),
+                Some(_) => eprintln!("official source {url}: route={route} no usable schedule action=next-route"),
+                None => if let Some(proxy) = proxy { proxy.cooldown().await; },
+            }
         }
         Err("official routes unavailable".into())
     }
@@ -256,17 +260,19 @@ impl Collector {
         }).flatten();
         let checked_at = Utc::now();
         let mut official = None;
+        let mut unconfirmed = None;
         let mut notice = Value::Null;
         if let Some(url) = official_url {
-            match self.read_official(url).await {
-                Ok(page) => {
-                    if let Ok(html) = std::str::from_utf8(&page) {
-                        notice = emergency::extract(html);
-                        official = emergency::fact(html)
-                            .and_then(|fact| feed(region, id, &json!({"fact":fact}), url, checked_at).ok());
-                    }
+            if let Err(error) = self.read_official(url, |page| {
+                let Some(schedule) = official_schedule(region, id, page, url, checked_at, &mut notice) else { return false; };
+                if confirms_schedule(&state, region, &schedule, checked_at) {
+                    official = Some(schedule);
+                    return true;
                 }
-                Err(error) => eprintln!("official source {region}: {error}"),
+                unconfirmed.get_or_insert(schedule);
+                false
+            }).await {
+                eprintln!("official source {region}: {error}");
             }
         }
         let incoming = if let Some(schedule) = official {
@@ -276,9 +282,18 @@ impl Collector {
                 if notice["active"].is_null() && payload["regionId"] == id && payload["meta"]["schemaVersion"] == "1.0.0" {
                     notice = mirror_notice(&payload, checked_at);
                 }
-                feed(region, id, &payload, SOURCE, Utc::now())
+                let schedule = feed(region, id, &payload, SOURCE, checked_at)?;
+                if official_url.is_some() && !confirms_schedule(&state, region, &schedule, checked_at) {
+                    let incoming = revision(&schedule.1);
+                    let saved = revision(&state["current"]["sourceUpdatedAt"]);
+                    let mirrored_at = payload["mirroredAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+                    eprintln!("schedule {region}: mirror did not confirm the saved graph (incoming={incoming:?}, saved={saved:?}, mirrored_at={mirrored_at:?})");
+                    if let Some(pending) = unconfirmed.take() { return Ok(pending); }
+                }
+                Ok(schedule)
             })
         } else { Err("no fresh schedule in mirror index".into()) };
+        let incoming = incoming.or_else(|error| unconfirmed.ok_or(error));
         let incoming = match (incoming, BACKUPS.iter().find(|(code, _)| *code == region)) {
             (Err(primary), Some((_, id))) => self.read(COMMUNITY, id).await
                 .and_then(|payload| feed(region, id, &payload, COMMUNITY_SOURCE, Utc::now()))
@@ -395,6 +410,14 @@ fn feed(region: &str, id: &str, payload: &Value, source: &'static str, now: Date
     let days = normalize(region, &payload["fact"], now);
     if days.is_empty() { return Err("no current schedule in feed".into()); }
     Ok((days, payload["fact"]["update"].clone(), source))
+}
+
+fn official_schedule(region: &str, id: &str, page: &[u8], url: &'static str, now: DateTime<Utc>, notice: &mut Value) -> Option<Incoming> {
+    let html = std::str::from_utf8(page).ok()?;
+    if notice["active"].is_null() {
+        *notice = emergency::extract(html);
+    }
+    feed(region, id, &json!({"fact": emergency::fact(html)?}), url, now).ok()
 }
 
 fn mirror_notice(payload: &Value, now: DateTime<Utc>) -> Value {
@@ -554,6 +577,27 @@ fn provisional_tomorrow(region: &str, day: &Value, update: &Value, now: DateTime
     all_on && revision(update).is_none_or(|at| at.date() != today || at.time() < chrono::NaiveTime::from_hms_opt(23, 40, 0).unwrap())
 }
 
+fn accepts_candidate(state: &Value, region: &str, day: &Value, saved: Option<&Value>, update: &Value, now: DateTime<Utc>) -> bool {
+    let Some(saved) = saved else { return !provisional_tomorrow(region, day, update, now); };
+    let date = day["date"].as_str().unwrap_or_default();
+    let old_version = state["mirrorVersions"].get(date).unwrap_or(&state["current"]["sourceUpdatedAt"]);
+    match (revision(old_version), revision(update)) {
+        (Some(old), Some(new)) => new > old || day == saved && new == old,
+        (Some(_), None) => day == saved,
+        (_, Some(_)) => true,
+        (None, None) => day == saved || state["mirrorPending"].get(date) == Some(day),
+    }
+}
+
+fn confirms_schedule(state: &Value, region: &str, (days, update, _): &Incoming, now: DateTime<Utc>) -> bool {
+    let old_days = state["current"]["days"].as_array().map(Vec::as_slice).unwrap_or_default();
+    current_dates(now).iter().any(|date| {
+        let saved = old_days.iter().find(|day| day["date"] == *date);
+        days.iter().find(|day| day["date"] == *date)
+            .is_some_and(|day| accepts_candidate(state, region, day, saved, update, now))
+    })
+}
+
 fn apply(state: &mut Value, region: &str, days: Vec<Value>, update: Value, source: &str, now: DateTime<Utc>) -> bool {
     let old = &state["current"];
     let old_days = old["days"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -566,18 +610,8 @@ fn apply(state: &mut Value, region: &str, days: Vec<Value>, update: Value, sourc
     for date in current_dates(now) {
         let old_version = previous_versions.get(&date).unwrap_or(&old["sourceUpdatedAt"]);
         let saved = old_days.iter().find(|day| day["date"] == date);
-        let candidate = days.iter().find(|day| day["date"] == date)
-            .filter(|day| saved.is_some() || !provisional_tomorrow(region, day, &update, now));
-        let use_candidate = candidate.is_some_and(|candidate| {
-            let Some(saved) = saved else { return true; };
-            match (revision(old_version), revision(&update)) {
-                (Some(old), Some(new)) => new > old || candidate == saved && new == old,
-                (Some(_), None) => candidate == saved,
-                (_, Some(_)) => true,
-                (None, None) => candidate == saved || state["mirrorPending"].get(&date) == Some(candidate),
-            }
-        });
-        if let Some(candidate) = candidate.filter(|_|use_candidate) {
+        let candidate = days.iter().find(|day| day["date"] == date);
+        if let Some(candidate) = candidate.filter(|day| accepts_candidate(state, region, day, saved, &update, now)) {
             accepted = true;
             versions.insert(date, if !update.is_null() { update.clone() } else { old_version.clone() });
             merged.push(candidate.clone());
@@ -611,6 +645,33 @@ mod tests {
     use super::*;
 
     fn now() -> DateTime<Utc> { "2026-12-04T12:00:00Z".parse().unwrap() }
+
+    #[test]
+    fn official_route_requires_a_parseable_current_schedule() {
+        let url = "https://www.dtek-oem.com.ua/ua/shutdowns";
+        let mut notice = Value::Null;
+        assert!(official_schedule("o", "odesa", b"<html>Challenge</html>", url, now(), &mut notice).is_none());
+        let fact = json!({"update":"04.12.2026 14:00","data":{
+            now().timestamp().to_string():{"GPV1.1":{"1":"no"}}
+        }});
+        let body = format!("DisconSchedule.fact = {fact};");
+        let (days, update, _) = official_schedule("o", "odesa", body.as_bytes(), url, now(), &mut notice).unwrap();
+        assert_eq!(days[0]["groups"]["1.1"][0], false);
+        assert_eq!(update, "04.12.2026 14:00");
+    }
+
+    #[test]
+    fn outdated_route_cannot_end_the_official_search() {
+        let day = json!({"date":"2026-12-04","groups":{"1.1":[false]}});
+        let version = json!("04.12.2026 13:00");
+        let mut state = json!({"current":{"days":[day.clone()],"sourceUpdatedAt":version}});
+        let older = (vec![day.clone()], json!("04.12.2026 12:00"), SOURCE);
+        assert!(!confirms_schedule(&state, "o", &older, now()));
+        assert!(!apply(&mut state, "o", older.0, older.1, older.2, now()));
+        let later = (vec![day], json!("04.12.2026 14:00"), "https://www.dtek-oem.com.ua/ua/shutdowns");
+        assert!(confirms_schedule(&state, "o", &later, now()));
+        assert!(apply(&mut state, "o", later.0, later.1, later.2, now()));
+    }
 
     #[test]
     fn normalizes_slots_and_operator_specific_groups() {
