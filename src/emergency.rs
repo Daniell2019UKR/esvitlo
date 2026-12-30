@@ -1,5 +1,6 @@
 use std::sync::LazyLock;
 
+use chrono::{DateTime, TimeDelta};
 use icu_normalizer::ComposingNormalizer;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -90,14 +91,11 @@ fn attention_text(html: &str) -> Result<Option<String>, ()> {
 pub fn extract(html: &str) -> Value {
     match attention_text(html) {
         Ok(Some(message)) if !message.is_empty() => classify(message),
-        Ok(None) if fact(html).is_some()
-            || (pattern!(r#"class=["'][^"']*discon_schedule"#).is_match(html)
-                && pattern!(r#"MicroModal\.show\(['"]modal-attention['"]\)"#).is_match(html)) => clear(),
-        _ => json!({"active":null,"message":null,"areas":[]}),
+        _ => unknown(),
     }
 }
 
-fn clear() -> Value { json!({"active":false,"message":null,"areas":[]}) }
+fn unknown() -> Value { json!({"active":null,"message":null,"areas":[]}) }
 
 pub fn classify(message: String) -> Value {
     let declarations = pattern!(r"(?i)(уникнути|уникати|запобігти|недопущення|избежать|предотвратить)\s+(можлив\p{L}*\s+)?(екстрен\p{L}*|аварійн\p{L}*|экстрен\p{L}*|аварийн\p{L}*)\s+(відключен\p{L}*|отключен\p{L}*)").replace_all(&message, "");
@@ -108,13 +106,16 @@ pub fn classify(message: String) -> Value {
         clause.to_lowercase().contains("відключен")
             && pattern!(r"(?i)(^|[^\p{L}])(введен\p{L}*|вводять|запроваджен\p{L}*|тривають|діють|застосовуються|продовжуються|продовжено)($|[^\p{L}])").is_match(&clause)
     });
-    let cancelled = pattern!(r"(?i)екстрен\p{L}*\s+відключен\p{L}*.{0,45}(скасовано|скасовані|не\s+застосовуються|завершено|припинено|відмінено)|(скасовано|скасовані|не\s+застосовуються|завершено|припинено|відмінено|відбій).{0,45}екстрен\p{L}*\s+відключен").is_match(&message);
+    let cancelled = pattern!(r"(?i)(екстрен\p{L}*|аварійн\p{L}*)\s+відключен\p{L}*\s+(скасован\p{L}*|завершен\p{L}*|припинен\p{L}*|відмінен\p{L}*|не\s+(діють|застосовуються))\b|(скасован\p{L}*|завершен\p{L}*|припинен\p{L}*|відмінен\p{L}*|відбій)\s+(екстрен\p{L}*|аварійн\p{L}*)\s+відключен").is_match(&message);
+    if cancelled && !active_declaration {
+        return json!({"active":false,"clearanceConfirmed":true,"message":null,"areas":[]});
+    }
     let restored = pattern!(r"(?i)аварійн\p{L}*\s+відключен\p{L}*\s+(скасован\p{L}*|завершен\p{L}*)|електропостачання\s+(повністю\s+)?відновлено|відновлено\s+електропостачання").is_match(&message);
-    let kind = match (emergency && (!cancelled || active_declaration), unplanned && !restored) {
+    let kind = match (emergency && (!cancelled || active_declaration), unplanned && (!restored || active_declaration)) {
         (true, true) => "mixed",
         (true, false) => "emergency",
         (false, true) => "unplanned",
-        (false, false) => return clear(),
+        (false, false) => return unknown(),
     };
     let mut areas = Vec::new();
     for area in pattern!(r"(?:^|[\s.!?])[УуВв]\s+((?:частині\s+)?[\p{L}’'ʼ-]+(?:\s+(?:та|і|й)\s+[\p{L}’'ʼ-]+|,\s*[\p{L}’'ʼ-]+)*\s+район(?:і|ах|у|ів|и))").captures_iter(&message) {
@@ -179,34 +180,68 @@ pub fn public_notice(notice: &Value) -> Value {
     public
 }
 
-fn signature(notice: &Value) -> Value {
+pub fn signature(notice: &Value) -> Value {
     match notice["active"].as_bool() {
         Some(true) => {
             let normalized = ComposingNormalizer::new_nfc().normalize(notice["message"].as_str().unwrap_or(""));
             let normalized = normalized.replace(['\u{00ad}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{2060}', '\u{feff}'], "");
-            let normalized = pattern!(r"(?i)\s*[—–-]\s*сайт\s+дтек\.?$").replace(normalized.trim(), "");
+            let normalized = pattern!(r"(?i)\s*[—–-]\s*(?:сайт\s+дтек|укренерго)(?:,\s*\d{1,2}:\d{2})?\.?$").replace(normalized.trim(), "");
             let text = normalized.replace(['«', '»', '“', '”', '"'], "")
                 .split_whitespace().collect::<Vec<_>>().join(" ");
             json!([notice["kind"].as_str().unwrap_or("emergency"), text.trim_end_matches(['.', '!', '?']).to_lowercase()])
         }
-        Some(false) => json!("clear"),
-        None => Value::Null,
+        Some(false) if notice["clearanceConfirmed"] == true => json!("explicit-clear"),
+        _ => Value::Null,
     }
+}
+
+fn recent(notice: &Value, now: &str) -> bool {
+    let Some(then) = notice["checkedAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()) else { return false; };
+    DateTime::parse_from_rfc3339(now).is_ok_and(|now| (TimeDelta::zero()..TimeDelta::hours(24)).contains(&(now - then)))
+}
+
+pub fn already_reported(state: &Value, notice: &Value) -> bool {
+    let key = signature(notice);
+    let Some(now) = notice["checkedAt"].as_str() else { return false; };
+    !key.is_null() && state["emergencySeen"].as_array().into_iter().flatten()
+        .any(|entry| entry["key"] == key && recent(entry, now))
 }
 
 pub fn confirm(state: &mut Value, incoming: Value, checked_at: &str) {
     if !state["emergency"].is_object() {
         state["emergency"] = json!({"active":null,"message":null,"areas":[],"checkedAt":null,"stale":true});
     }
+    if state["emergency"]["active"] == false && state["emergency"]["clearanceConfirmed"] != true {
+        state["emergency"]["active"] = Value::Null;
+    }
+    if !state["emergencySeen"].is_array() { state["emergencySeen"] = json!([]); }
+    let previous = state["emergency"].clone();
+    let seen = state["emergencySeen"].as_array_mut().unwrap();
+    seen.retain(|entry| recent(entry, checked_at));
+    if previous["active"] == true && recent(&previous, checked_at) {
+        let key = signature(&previous);
+        if !seen.iter().any(|entry| entry["key"] == key) {
+            seen.push(json!({"key":key,"checkedAt":previous["checkedAt"]}));
+        }
+    }
     let key = signature(&incoming);
     if key.is_null() {
         state["emergency"]["stale"] = json!(true);
         state["emergencyCandidate"] = Value::Null;
     } else if key == signature(&state["emergency"]) || key == state["emergencyCandidate"] {
-        if key != signature(&state["emergency"]) { state["emergency"] = incoming; }
+        if key != signature(&state["emergency"]) {
+            state["emergencyRepeated"] = json!(incoming["active"] == true
+                && state["emergencySeen"].as_array().is_some_and(|seen| seen.iter().any(|entry| entry["key"] == key)));
+            state["emergency"] = incoming;
+        }
         state["emergency"]["checkedAt"] = json!(checked_at);
         state["emergency"]["stale"] = json!(false);
         state["emergencyCandidate"] = Value::Null;
+        if state["emergency"]["active"] == true {
+            let seen = state["emergencySeen"].as_array_mut().unwrap();
+            seen.retain(|entry| entry["key"] != key);
+            seen.push(json!({"key":key,"checkedAt":checked_at}));
+        }
     } else {
         state["emergency"]["stale"] = json!(true);
         state["emergencyCandidate"] = key;
@@ -237,9 +272,32 @@ mod tests {
     #[test]
     fn handles_advice_cancellation_and_parallel_outages() {
         let modal = |text: &str| extract(&format!("<div id='modal-attention'>{text}</div>"));
-        assert_eq!(modal("Просимо уникнути екстрених відключень.")["active"], false);
+        assert!(modal("Просимо уникнути екстрених відключень.")["active"].is_null());
         assert_eq!(modal("Екстрені відключення скасовано. Графіки знову діють.")["active"], false);
         assert_eq!(modal("У Одесі екстрені відключення тривають, а в іншому районі їх скасовано.")["active"], true);
         assert!(extract("<div id='modal-attention'>Екстрені відключення")["active"].is_null());
+    }
+
+    #[test]
+    fn only_explicit_clearance_ends_an_active_warning() {
+        let current = "2026-12-30T10:00:00Z";
+        let later = "2026-12-30T10:03:00Z";
+        let note = classify("В Одеській області діють аварійні відключення.".into());
+        let mut state = json!({"emergency": note});
+        for page in [
+            r#"DisconSchedule.fact = {};"#,
+            r#"<div id="modal-attention">Ми проводимо технічні роботи.</div>"#,
+        ] {
+            confirm(&mut state, extract(page), current);
+            confirm(&mut state, extract(page), later);
+            assert_eq!(state["emergency"]["active"], true);
+            assert_eq!(state["emergency"]["stale"], true);
+        }
+        let clear = classify("Аварійні відключення скасовано. Графіки знову діють.".into());
+        confirm(&mut state, clear.clone(), current);
+        assert_eq!(state["emergency"]["active"], true);
+        confirm(&mut state, clear, later);
+        assert_eq!(state["emergency"]["active"], false);
+        assert_eq!(state["emergency"]["clearanceConfirmed"], true);
     }
 }

@@ -272,7 +272,11 @@ async fn legacy_schedule(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -
         return api::failure(StatusCode::BAD_REQUEST, "Invalid region; see /api/v1/regions");
     };
     match app.snapshot(region).await {
-        Ok(snapshot) => {
+        Ok(mut snapshot) => {
+            if let Some(fields) = snapshot.as_object_mut() {
+                fields.remove("emergencySeen");
+                fields.remove("emergencyRepeated");
+            }
             let mut response = Json(snapshot).into_response();
             api::put(response.headers_mut(), header::CACHE_CONTROL, "no-store");
             response

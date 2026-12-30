@@ -209,14 +209,15 @@ pub fn push_events(before: &Value, after: &Value, region: &str, dates: &[String;
     let active = notice["active"].as_bool();
     let previously_active = old_notice["active"].as_bool();
     if notice.is_object() && notice["stale"] != true
-        && (active == Some(true) || active == Some(false) && previously_active == Some(true))
+        && (active == Some(true) && after["emergencyRepeated"] != true && !crate::emergency::already_reported(before, notice)
+            || active == Some(false) && notice["clearanceConfirmed"] == true && previously_active == Some(true))
     {
         let message = normalized(&notice["message"]);
         let old_message = normalized(&old_notice["message"]);
         let same_kind = notice["kind"] == old_notice["kind"];
         let only_narrows_districts = active == Some(true) && active == previously_active && same_kind
             && crate::emergency::only_narrows_districts(&old_message, &message);
-        if !only_narrows_districts && (active != previously_active || !same_kind || message != old_message) {
+        if !only_narrows_districts && crate::emergency::signature(notice) != crate::emergency::signature(old_notice) {
             let (kind, body) = if active == Some(true) {
                 let kind = match notice["kind"].as_str() {
                     Some("unplanned") => "unplanned",
@@ -265,6 +266,29 @@ pub fn push_events(before: &Value, after: &Value, region: &str, dates: &[String;
 mod tests {
     use serde_json::json;
     use super::*;
+
+    #[test]
+    fn does_not_reannounce_a_recent_warning_after_source_changes_or_clearance() {
+        let dates = ["2026-12-30".into(), "2026-12-31".into()];
+        let first = crate::emergency::classify("«В Одесі діють аварійні відключення» — Укренерго, 08:52".into());
+        let same = crate::emergency::classify("В Одесі діють аварійні відключення. — сайт ДТЕК".into());
+        let other = crate::emergency::classify("В Одеській області діють екстрені відключення.".into());
+        let clear = crate::emergency::classify("Аварійні відключення скасовано.".into());
+        let mut state = json!({});
+        let mut confirm = |notice: Value, minute: usize| {
+            let before = state.clone();
+            for minute in [minute, minute + 1] {
+                crate::emergency::confirm(&mut state, notice.clone(), &format!("2026-12-30T10:{minute:02}:00Z"));
+            }
+            push_events(&before, &state, "o", &dates)
+        };
+        assert_eq!(confirm(first, 0)[0].kind, "unplanned");
+        assert!(confirm(same.clone(), 3).is_empty());
+        assert_eq!(confirm(other, 6)[0].kind, "emergency");
+        assert_eq!(confirm(clear, 9)[0].kind, "clearance");
+        assert!(confirm(same, 12).is_empty());
+        assert!(push_events(&Value::Null, &state, "o", &dates).is_empty());
+    }
 
     #[test]
     fn does_not_repeat_a_notice_when_only_the_affected_districts_shrink() {
@@ -327,6 +351,8 @@ mod tests {
         assert_eq!(event_payload(&events[0], "o", "Одеса")["data"]["group"], "1.1");
         after["emergency"]["stale"] = json!(false);
         after["error"] = json!("Offline");
+        assert!(push_events(&before, &after, "o", &dates).is_empty());
+        after["emergency"]["clearanceConfirmed"] = json!(true);
         let events = push_events(&before, &after, "o", &dates);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "clearance");
