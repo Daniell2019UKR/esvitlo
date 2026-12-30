@@ -574,7 +574,7 @@ fn provisional_tomorrow(region: &str, day: &Value, update: &Value, now: DateTime
     let all_on = !groups.is_empty() && groups.values().all(|slots| slots.as_array()
         .is_some_and(|slots| slots.len() == 48 && slots.iter().all(|value| *value == Value::Bool(true))));
     // An all-on first publication needs an evening source revision, not just the clock reaching evening.
-    all_on && revision(update).is_none_or(|at| at.date() != today || at.time() < chrono::NaiveTime::from_hms_opt(23, 40, 0).unwrap())
+    all_on && revision(update).is_none_or(|at| at.date() != today || at.time() < chrono::NaiveTime::from_hms_opt(23, 59, 0).unwrap())
 }
 
 fn accepts_candidate(state: &Value, region: &str, day: &Value, saved: Option<&Value>, update: &Value, now: DateTime<Utc>) -> bool {
@@ -727,10 +727,10 @@ mod tests {
         assert!(apply(&mut early_cancellation,"o",vec![today.clone(),green.clone()],early, SOURCE,morning));
         assert_eq!(early_cancellation["current"]["days"],json!([today.clone(),green.clone()]));
         let mut green_state = json!({});
-        let late: DateTime<Utc> = "2026-12-04T21:45:00Z".parse().unwrap();
-        assert!(apply(&mut green_state,"o",vec![today.clone(),green.clone()],json!("04.12.2026 23:39"),SOURCE,late));
+        let late: DateTime<Utc> = "2026-12-04T21:59:30Z".parse().unwrap();
+        assert!(apply(&mut green_state,"o",vec![today.clone(),green.clone()],json!("04.12.2026 23:58"),SOURCE,late));
         assert_eq!(green_state["current"]["days"],json!([today.clone()]));
-        assert!(apply(&mut green_state,"o",vec![today.clone(),green.clone()],json!("04.12.2026 23:40"),SOURCE,late));
+        assert!(apply(&mut green_state,"o",vec![today.clone(),green.clone()],json!("04.12.2026 23:59"),SOURCE,late));
         assert_eq!(green_state["current"]["days"],json!([today,green]));
     }
 
