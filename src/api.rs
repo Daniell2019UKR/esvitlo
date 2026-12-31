@@ -132,6 +132,11 @@ pub fn schedules(snapshot: &Value, query: &Query, incoming: &HeaderMap, now: Dat
         "emergency":crate::emergency::public_notice(&snapshot["emergency"]),"source":snapshot["source"],"dataSource":snapshot["dataSource"],
         "telegramEnabled":snapshot["telegramEnabled"],"telegramUsername":snapshot["telegramUsername"]
     });
+    if days.is_empty() && snapshot["error"].is_null()
+        && snapshot["unpublishedDate"] == now.with_timezone(&Kyiv).date_naive().to_string()
+        && timestamp(&snapshot["checkedAt"]).is_some_and(|checked| (0..=stale_after).contains(&(now - checked).num_milliseconds())) {
+        payload["scheduleStatus"] = json!("unpublished");
+    }
     if query.include.is_some() {
         let previous = list(&snapshot["previous"]["days"]).iter().filter_map(|day| {
             if retained.contains(&&day["date"]) { return None; }
@@ -224,6 +229,7 @@ mod tests {
     async fn unpublished_schedule_after_kyiv_midnight_is_a_successful_empty_response() {
         let now = "2026-12-25T22:01:00Z".parse().unwrap();
         let snapshot = json!({"region":"o","current":{"days":[{"date":"2026-12-25","groups":{"1.1":[true]}}]},
+            "unpublishedDate":"2026-12-26","checkedAt":"2026-12-25T22:00:30Z",
             "lastSuccess":"2026-12-25T21:59:00Z","emergency":{"active":true,"message":"test"},
             "api":{"refreshIntervalSeconds":180,"nextRefreshAt":"2026-12-25T22:03:00Z"}});
         let response = schedules(&snapshot, &Query::parse(Some("include=previous&group=1.1")).unwrap(), &HeaderMap::new(), now);
@@ -232,6 +238,7 @@ mod tests {
         assert_eq!(response.headers()[header::RETRY_AFTER], "120");
         let body: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(body["days"], json!([]));
+        assert_eq!(body["scheduleStatus"], "unpublished");
         assert_eq!(body["previousDays"], json!([]));
         assert_eq!(body["stale"], true);
         assert_eq!(body["emergency"]["active"], true);
@@ -240,6 +247,9 @@ mod tests {
         let before = "2026-12-25T21:59:00Z".parse().unwrap();
         assert_eq!(active_days(&snapshot, before).count(), 1);
         assert_eq!(active_days(&snapshot, now).count(), 0);
+        let expired = schedules(&snapshot, &Query::default(), &HeaderMap::new(), now + TimeDelta::hours(1));
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(expired.into_body(), 65536).await.unwrap()).unwrap();
+        assert!(body["scheduleStatus"].is_null());
     }
 
     #[test]

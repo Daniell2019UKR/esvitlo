@@ -260,11 +260,16 @@ impl Collector {
         }).flatten();
         let checked_at = Utc::now();
         let mut official = None;
+        let mut unpublished = false;
         let mut unconfirmed = None;
         let mut notice = Value::Null;
         if let Some(url) = official_url {
             if let Err(error) = self.read_official(url, |page| {
                 let Some(schedule) = official_schedule(region, id, page, url, checked_at, &mut notice) else { return false; };
+                if schedule.0.is_empty() {
+                    unpublished = true;
+                    return false;
+                }
                 if confirms_schedule(&state, region, &schedule, checked_at) {
                     official = Some(schedule);
                     return true;
@@ -311,6 +316,7 @@ impl Collector {
         state["api"] = json!({
             "endpoint":"/api/v1/schedules","refreshIntervalSeconds":PERIOD.as_secs(),"nextRefreshAt":iso(refresh)
         });
+        state.as_object_mut().unwrap().remove("unpublishedDate");
         let result = match incoming {
             Ok((days, update, source)) => {
                 if apply(&mut state, region, days, update, source, now) {
@@ -322,6 +328,12 @@ impl Collector {
                     state["error"] = json!(schedule_error(&state, now, "Джерело не підтвердило актуальність графіка."));
                     Err("schedule revision not confirmed".into())
                 }
+            }
+            Err(_) if unpublished && checked_at.with_timezone(&Kyiv).date_naive() == now.with_timezone(&Kyiv).date_naive()
+                && !has_saved_schedule(&state, now) => {
+                state["unpublishedDate"] = json!(current_dates(now)[0]);
+                state["error"] = Value::Null;
+                Ok(())
             }
             Err(error) => {
                 state["error"] = json!(schedule_error(&state, now, "Джерело тимчасово недоступне."));
@@ -394,12 +406,15 @@ fn count_success(result: Result<bool, tokio::task::JoinError>) -> usize {
     }
 }
 
-fn schedule_error(state: &Value, now: DateTime<Utc>, context: &str) -> String {
+fn has_saved_schedule(state: &Value, now: DateTime<Utc>) -> bool {
     let dates = current_dates(now);
-    let saved = state["current"]["days"].as_array().is_some_and(|days| {
+    state["current"]["days"].as_array().is_some_and(|days| {
         days.iter().any(|day| dates.iter().any(|date| day["date"] == *date))
-    });
-    let detail = if saved { "Показуємо останній збережений графік." } else { "Актуального збереженого графіка немає." };
+    })
+}
+
+fn schedule_error(state: &Value, now: DateTime<Utc>, context: &str) -> String {
+    let detail = if has_saved_schedule(state, now) { "Показуємо останній збережений графік." } else { "Актуального збереженого графіка немає." };
     format!("{context} {detail}")
 }
 
@@ -417,7 +432,14 @@ fn official_schedule(region: &str, id: &str, page: &[u8], url: &'static str, now
     if notice["active"].is_null() {
         *notice = emergency::extract(html);
     }
-    feed(region, id, &json!({"fact": emergency::fact(html)?}), url, now).ok()
+    let fact = emergency::fact(html)?;
+    let empty = fact["data"].as_array().is_some_and(Vec::is_empty)
+        || fact["data"].as_object().is_some_and(Map::is_empty);
+    let today = fact["today"].as_i64().and_then(|epoch| DateTime::from_timestamp(epoch, 0));
+    if empty && today.is_some_and(|date| date.with_timezone(&Kyiv).date_naive() == now.with_timezone(&Kyiv).date_naive()) {
+        return Some((Vec::new(), fact["update"].clone(), url));
+    }
+    feed(region, id, &json!({"fact": fact}), url, now).ok()
 }
 
 fn mirror_notice(payload: &Value, now: DateTime<Utc>) -> Value {
@@ -658,6 +680,20 @@ mod tests {
         let (days, update, _) = official_schedule("o", "odesa", body.as_bytes(), url, now(), &mut notice).unwrap();
         assert_eq!(days[0]["groups"]["1.1"][0], false);
         assert_eq!(update, "04.12.2026 14:00");
+    }
+
+    #[test]
+    fn distinguishes_an_explicitly_empty_dtek_feed_from_unusable_responses() {
+        let url = "https://www.dtek-oem.com.ua/ua/shutdowns";
+        let parse = |data: Value, date: i64| {
+            let page = format!("DisconSchedule.fact = {};", json!({"data":data,"today":date}));
+            official_schedule("o", "odesa", page.as_bytes(), url, now(), &mut Value::Null)
+        };
+        assert!(parse(json!([]), now().timestamp()).unwrap().0.is_empty());
+        assert!(parse(json!({}), now().timestamp()).unwrap().0.is_empty());
+        assert!(parse(json!([]), (now() - TimeDelta::days(1)).timestamp()).is_none());
+        assert!(parse(json!(null), now().timestamp()).is_none());
+        assert!(parse(json!({"unknown":{}}), now().timestamp()).is_none());
     }
 
     #[test]

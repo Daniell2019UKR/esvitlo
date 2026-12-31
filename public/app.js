@@ -164,6 +164,13 @@ function renderMyGroup(dates, now, stale){
  const days=data.current?.days??[];
  const today=days.find(day=>day.date===dates[0])?.groups[filter]??[];
  const tomorrow=days.find(day=>day.date===dates[1])?.groups[filter]??[];
+ if(data.scheduleStatus==='unpublished'&&!today.length){
+  card.dataset.state='unknown';
+  setText('#my-group-state','Графіка на сьогодні ще немає');
+  setText('#my-group-next','');
+  setText('#my-group-note','');
+  return;
+ }
  const index=Math.floor(currentSlot(now));
  const value=today[index];
  setText('#my-group-state',value===true?'За графіком світло є':value===false?'За графіком світла немає':'Немає даних на цей час');
@@ -329,7 +336,8 @@ function render(){
  const stale=data.stale||!data.lastSuccess||now-new Date(data.lastSuccess)>Math.max(300000,(data.api?.refreshIntervalSeconds||120)*2500);
  const saved=stale||connectionError||Boolean(data.error);
  $('#notice').textContent=rateLimited?'Сервер просить зачекати. Повторимо перевірку автоматично.':
-  relevant&&saved?'Показуємо збережений графік.':connectionError?'Не вдалося завантажити графік. Повторюємо спробу автоматично.':data.error||'';
+  relevant&&saved?'Показуємо збережений графік.':connectionError?'Не вдалося завантажити графік. Повторюємо спробу автоматично.':
+  data.scheduleStatus==='unpublished'?'ДТЕК ще не опублікував графік на сьогодні.':data.error||'';
  renderMyGroup(dates,now,saved);
  setText('#jump-tomorrow',data.current?.days.some(day=>day.date===dates[1])?'Завтра':'Завтра · очікуємо');
  $('#updated').textContent=data.lastSuccess?`Дані отримано: ${time(data.lastSuccess)}`:'';
