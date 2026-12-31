@@ -91,6 +91,14 @@ fn group_exists(snapshot: &Value, name: &str) -> bool {
     (1..=6).any(|i| name == format!("{i}.1") || name == format!("{i}.2"))
 }
 
+pub fn unpublished_today(snapshot: &Value, now: DateTime<Utc>) -> bool {
+    let interval = snapshot["api"]["refreshIntervalSeconds"].as_i64().unwrap_or(180);
+    let freshness_ms = 300_000.max(interval.saturating_mul(2_500));
+    snapshot["error"].is_null()
+        && snapshot["unpublishedDate"] == now.with_timezone(&Kyiv).date_naive().to_string()
+        && timestamp(&snapshot["checkedAt"]).is_some_and(|checked| (0..=freshness_ms).contains(&(now - checked).num_milliseconds()))
+}
+
 pub fn schedules(snapshot: &Value, query: &Query, incoming: &HeaderMap, now: DateTime<Utc>) -> Response {
     if query.include.as_deref().is_some_and(|value| value != "previous") {
         return failure(StatusCode::BAD_REQUEST, "Invalid include; expected previous");
@@ -132,9 +140,7 @@ pub fn schedules(snapshot: &Value, query: &Query, incoming: &HeaderMap, now: Dat
         "emergency":crate::emergency::public_notice(&snapshot["emergency"]),"source":snapshot["source"],"dataSource":snapshot["dataSource"],
         "telegramEnabled":snapshot["telegramEnabled"],"telegramUsername":snapshot["telegramUsername"]
     });
-    if days.is_empty() && snapshot["error"].is_null()
-        && snapshot["unpublishedDate"] == now.with_timezone(&Kyiv).date_naive().to_string()
-        && timestamp(&snapshot["checkedAt"]).is_some_and(|checked| (0..=stale_after).contains(&(now - checked).num_milliseconds())) {
+    if days.is_empty() && unpublished_today(snapshot, now) {
         payload["scheduleStatus"] = json!("unpublished");
     }
     if query.include.is_some() {

@@ -710,7 +710,15 @@ fn schedule(snapshot: &Value, sub: &Value, now: DateTime<Utc>) -> String {
             result.push_str(&format!("{name}: {line}\n"));
         }
     }
-    if !has_days { result.push_str("Графік на сьогодні та завтра ще не опубліковано."); }
+    if !has_days {
+        let message = if api::unpublished_today(snapshot, now) {
+            "ДТЕК ще не опублікував графік на сьогодні."
+        } else {
+            snapshot["error"].as_str().filter(|error| !error.is_empty())
+                .unwrap_or("Графік на сьогодні та завтра наразі недоступний.")
+        };
+        result.push_str(message);
+    }
     result
 }
 
@@ -759,6 +767,15 @@ mod tests {
     }
 
     #[test]
+    fn distinguishes_unpublished_schedules_from_source_errors() {
+        let now = "2026-12-31T12:00:00Z".parse().unwrap();
+        let mut snapshot = json!({"unpublishedDate":"2026-12-31","checkedAt":"2026-12-31T11:59:00Z"});
+        assert_eq!(schedule(&snapshot, &Value::Null, now), "ДТЕК ще не опублікував графік на сьогодні.");
+        snapshot["error"] = json!("Джерело тимчасово недоступне.");
+        assert_eq!(schedule(&snapshot, &Value::Null, now), "Джерело тимчасово недоступне.");
+    }
+
+    #[test]
     fn schedules_preserve_unknown_slots_and_skip_reminders_during_emergency() {
         let mut snapshot = json!({"current":{"days":[{"date":"2026-12-05","groups":{"1.1":[true,false,null],"2.1":[true,true,true]}}]}});
         let sub = json!({"groups":["1.1"],"view":"intervals"});
@@ -781,7 +798,7 @@ mod tests {
         let tomorrow = json!({"date":"2026-12-27","groups":{"1.1":[false]}});
         let sub = json!({"groups":["1.1"]});
         let snapshot = json!({"current":{"days":[yesterday]}});
-        assert_eq!(schedule(&snapshot, &sub, now), "Графік на сьогодні та завтра ще не опубліковано.");
+        assert_eq!(schedule(&snapshot, &sub, now), "Графік на сьогодні та завтра наразі недоступний.");
         let snapshot = json!({"current":{"days":[yesterday,tomorrow]}});
         let text = schedule(&snapshot, &sub, now);
         assert!(!text.contains("2026-12-25"));
